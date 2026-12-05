@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""imgnews5 — Sunday 6 December 2026 world news in one image (1024x1024).
+"""Sunday 6 December 2026 world news, drawn as one 1024x1024 image.
 
-Stdlib only at runtime. Text comes from a font atlas (DejaVu, generated
-in-session with PIL, embedded below as zlib+base64, binarised at
-threshold 64 so small grey letter stems survive). Everything is drawn
-by this program: masthead, stat strip, timeline, lead card, 12 scene
-cards, world map, also-on list, date check. No network, deterministic.
+Runs on the standard library alone. Lettering comes from a DejaVu font
+atlas baked into this file (zlib + base64, binarised at threshold 64 so
+the thin grey stems of small letters survive). The program paints every
+panel itself: masthead, six-stat strip, UTC timeline, lead card, twelve
+scene cards, world map, also-on list and the date-check box. No network
+access; the same input always yields the same bytes.
 """
 import base64
 import math
@@ -39,11 +40,15 @@ ATLAS = None
 
 
 def atlas_pixels():
+    """Lazily inflate the embedded font atlas; cache it in ATLAS."""
     global ATLAS
-    if ATLAS is None:
-        ATLAS = zlib.decompress(base64.b64decode(ATLAS_B64))
-        if len(ATLAS) != ATLAS_W * ATLAS_H:
-            raise ValueError("font atlas size mismatch: got %d bytes, expected %d" % (len(ATLAS), ATLAS_W * ATLAS_H))
+    if ATLAS is not None:
+        return ATLAS
+    raw = zlib.decompress(base64.b64decode(ATLAS_B64))
+    want = ATLAS_W * ATLAS_H
+    if len(raw) != want:
+        raise ValueError("font atlas size mismatch: got %d bytes, expected %d" % (len(raw), want))
+    ATLAS = raw
     return ATLAS
 
 
@@ -51,25 +56,25 @@ class Canvas:
     def __init__(self, w, h, bg):
         self.w = w
         self.h = h
-        row = bytes(bg) * w
-        self.px = bytearray(row * h)
+        # One flat RGB buffer, every pixel prefilled with the background.
+        self.px = bytearray(bytes(bg) * (w * h))
 
     def set(self, x, y, c):
-        if 0 <= x < self.w and 0 <= y < self.h:
-            i = (y * self.w + x) * 3
-            self.px[i] = c[0]
-            self.px[i + 1] = c[1]
-            self.px[i + 2] = c[2]
+        if x < 0 or y < 0 or x >= self.w or y >= self.h:
+            return
+        off = (y * self.w + x) * 3
+        self.px[off:off + 3] = bytes(c)
 
     def rect(self, x, y, w, h, c):
-        x0, y0 = max(0, x), max(0, y)
-        x1, y1 = min(self.w, x + w), min(self.h, y + h)
-        if x1 <= x0 or y1 <= y0:
+        lo_x, lo_y = max(0, x), max(0, y)
+        hi_x, hi_y = min(self.w, x + w), min(self.h, y + h)
+        span = hi_x - lo_x
+        if span <= 0 or hi_y <= lo_y:
             return
-        row = bytes(c) * (x1 - x0)
-        for yy in range(y0, y1):
-            i = (yy * self.w + x0) * 3
-            self.px[i:i + len(row)] = row
+        fill = bytes(c) * span
+        for yy in range(lo_y, hi_y):
+            off = (yy * self.w + lo_x) * 3
+            self.px[off:off + len(fill)] = fill
 
     def hline(self, x, y, w, c, t=1):
         for k in range(t):
@@ -82,42 +87,45 @@ class Canvas:
     def line(self, x0, y0, x1, y1, c, t=1):
         dx, dy = x1 - x0, y1 - y0
         steps = max(abs(dx), abs(dy), 1)
+        half = t // 2
         for s in range(steps + 1):
-            x = x0 + dx * s // steps
-            y = y0 + dy * s // steps
+            px = x0 + dx * s // steps
+            py = y0 + dy * s // steps
             if t <= 1:
-                self.set(x, y, c)
+                self.set(px, py, c)
             else:
-                self.rect(x - t // 2, y - t // 2, t, t, c)
+                self.rect(px - half, py - half, t, t, c)
 
     def circle(self, cx, cy, r, c):
         for dy in range(-r, r + 1):
-            dx = int(math.sqrt(max(0, r * r - dy * dy)))
-            self.rect(cx - dx, cy + dy, dx * 2 + 1, 1, c)
+            half = int(math.sqrt(max(0, r * r - dy * dy)))
+            self.rect(cx - half, cy + dy, half * 2 + 1, 1, c)
 
     def ring(self, cx, cy, r, c, t=2):
-        for dy in range(-r, r + 1):
-            dx = int(math.sqrt(max(0, r * r - dy * dy)))
-            for k in range(t):
-                rr = r - k
-                if rr < 0:
-                    break
-                ddx = int(math.sqrt(max(0, rr * rr - dy * dy)))
-                self.rect(cx - ddx, cy + dy, ddx * 2 + 1, 1, c)
+        # Concentric filled discs, outermost first; the union is the disc
+        # of radius r, drawn ring-thick by overpainting smaller discs.
+        for k in range(t):
+            rr = r - k
+            if rr < 0:
+                break
+            self.circle(cx, cy, rr, c)
 
     def ellipse(self, cx, cy, rx, ry, c):
         for dy in range(-ry, ry + 1):
-            dx = int(rx * math.sqrt(max(0.0, 1.0 - (dy * dy) / float(ry * ry))))
-            self.rect(cx - dx, cy + dy, dx * 2 + 1, 1, c)
+            frac = 1.0 - (dy * dy) / float(ry * ry)
+            half = int(rx * math.sqrt(max(0.0, frac)))
+            self.rect(cx - half, cy + dy, half * 2 + 1, 1, c)
 
     def poly(self, pts, c):
-        # scanline polygon fill
+        # Scanline fill: for each row, gather the x where polygon edges
+        # cross it, sort, and fill between successive pairs.
         if len(pts) < 3:
             return
-        ys = [p[1] for p in pts]
-        for y in range(max(0, min(ys)), min(self.h, max(ys) + 1)):
+        top = max(0, min(p[1] for p in pts))
+        bot = min(self.h, max(p[1] for p in pts) + 1)
+        n = len(pts)
+        for y in range(top, bot):
             xs = []
-            n = len(pts)
             for i in range(n):
                 x0, y0 = pts[i]
                 x1, y1 = pts[(i + 1) % n]
@@ -125,7 +133,8 @@ class Canvas:
                     xs.append(x0 + (y - y0) * (x1 - x0) / float(y1 - y0))
             xs.sort()
             for k in range(0, len(xs) - 1, 2):
-                self.rect(int(math.ceil(xs[k])), y, int(xs[k + 1]) - int(math.ceil(xs[k])) + 1, 1, c)
+                start = int(math.ceil(xs[k]))
+                self.rect(start, y, int(xs[k + 1]) - start + 1, 1, c)
 
     def vgrad(self, x, y, w, h, top, bot):
         for yy in range(h):
@@ -134,70 +143,76 @@ class Canvas:
             self.rect(x, y + yy, w, 1, c)
 
     def text(self, x, yb, s, weight, size, c):
-        """Draw string with baseline at yb. Returns end x."""
+        """Draw a string with its baseline at yb; return the end x."""
         ap = atlas_pixels()
-        px = x
+        cur = x
         for ch in s:
-            m = GLYPHS.get("%s|%d|%d" % (weight, size, ord(ch)))
-            if m is None:
-                px += size // 2
+            g = GLYPHS.get("%s|%d|%d" % (weight, size, ord(ch)))
+            if g is None:
+                cur += size // 2
                 continue
-            ax, ay, w, h, bx, top_off, adv = m
-            if w > 0:
-                for row in range(h):
+            ax, ay, gw, gh, bx, top_off, adv = g
+            if gw > 0:
+                for row in range(gh):
                     yy = yb + top_off + row
                     if 0 <= yy < self.h:
                         base = (ay + row) * ATLAS_W + ax
-                        for col in range(w):
+                        for col in range(gw):
                             if ap[base + col]:
-                                self.set(px + bx + col, yy, c)
-            px += adv
-        return px
+                                self.set(cur + bx + col, yy, c)
+            cur += adv
+        return cur
 
     def tw(self, s, weight, size):
-        tot = 0
+        total = 0
         for ch in s:
-            m = GLYPHS.get("%s|%d|%d" % (weight, size, ord(ch)))
-            tot += m[6] if m else size // 2
-        return tot
+            g = GLYPHS.get("%s|%d|%d" % (weight, size, ord(ch)))
+            total += g[6] if g else size // 2
+        return total
 
     def wrap(self, s, weight, size, maxw):
-        words = s.split(" ")
-        lines, cur = [], ""
-        for wd in words:
-            trial = (cur + " " + wd).strip()
-            if self.tw(trial, weight, size) <= maxw or not cur:
-                cur = trial
+        lines = []
+        cur = ""
+        for wd in s.split(" "):
+            cand = (cur + " " + wd).strip()
+            fits = self.tw(cand, weight, size) <= maxw
+            if fits or cur == "":
+                cur = cand
             else:
                 lines.append(cur)
                 cur = wd
-        if cur:
+        if cur != "":
             lines.append(cur)
         return lines
 
     def block(self, x, y, s, weight, size, maxw, leading, c, maxlines=None):
-        """Draw wrapped text; y is the TOP of the first line. Returns y after."""
+        """Draw wrapped text; y is the top of the first line. Return y after."""
         lines = self.wrap(s, weight, size, maxw)
         if maxlines is not None and len(lines) > maxlines:
             lines = lines[:maxlines]
-            # add ellipsis to the last line if it was cut
-            while lines and self.tw(lines[-1] + "\u2026", weight, size) > maxw:
-                lines[-1] = lines[-1][:-1]
-            lines[-1] = lines[-1].rstrip() + "\u2026"
+            last = lines[-1]
+            # Trim the last line until an ellipsis fits inside maxw.
+            while self.tw(last + "\u2026", weight, size) > maxw:
+                last = last[:-1]
+            lines[-1] = last.rstrip() + "\u2026"
+        # Baseline sits at top + ascent; DejaVu ascent is ~0.8 * size.
+        base_off = int(size * 0.83)
         for ln in lines:
-            # baseline = top + ascent-ish; DejaVu ascent ~0.8 * size
-            self.text(x, y + int(size * 0.83), ln, weight, size, c)
+            self.text(x, y + base_off, ln, weight, size, c)
             y += leading
         return y
 
     def chip(self, x, y, label, bg, fg=WHITE):
-        w = self.tw(label, "b", 8) + 10
+        pad = 10
+        w = self.tw(label, "b", 8) + pad
         self.rect(x, y, w, 13, bg)
-        self.text(x + 5, y + 10, label, "b", 8, fg)
+        self.text(x + pad // 2, y + 10, label, "b", 8, fg)
         return w
 
 
 def png_bytes(cv):
+    # Scanlines with a zero filter byte each, zlib level 9, then IHDR /
+    # IDAT / IEND chunks with CRCs. Deterministic for a given canvas.
     raw = bytearray()
     stride = cv.w * 3
     for y in range(cv.h):
@@ -206,12 +221,12 @@ def png_bytes(cv):
     comp = zlib.compress(bytes(raw), 9)
 
     def chunk(tag, data):
-        out = struct.pack(">I", len(data)) + tag + data
-        out += struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        return out
+        body = struct.pack(">I", len(data)) + tag + data
+        return body + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
     ihdr = struct.pack(">IIBBBBB", cv.w, cv.h, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", comp) + chunk(b"IEND", b"")
+    sig = b"\x89PNG\r\n\x1a\n"
+    return sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", comp) + chunk(b"IEND", b"")
 
 # Font atlas generated in-session by gen_atlas.py (PIL + DejaVu, threshold 64).
 ATLAS_W = 1024
@@ -219,26 +234,26 @@ ATLAS_H = 657
 ATLAS_B64 = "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"
 GLYPHS = {"r|8|32":[0,0,0,0,0,0,3],"r|8|33":[870,639,3,6,0,-6,3],"r|8|34":[780,639,4,6,0,-6,4],"r|8|35":[54,623,7,7,0,-7,7],"r|8|36":[161,631,5,7,0,-6,5],"r|8|37":[874,631,8,6,0,-6,8],"r|8|38":[293,639,6,6,0,-6,6],"r|8|39":[902,639,2,6,0,-6,2],"r|8|40":[459,631,3,7,0,-7,3],"r|8|41":[463,631,3,7,0,-7,3],"r|8|42":[785,639,4,6,0,-6,4],"r|8|43":[308,646,7,5,0,-5,7],"r|8|44":[880,652,3,2,0,-1,3],"r|8|45":[622,652,3,3,0,-3,3],"r|8|46":[947,652,3,1,0,-1,3],"r|8|47":[467,631,3,7,0,-6,3],"r|8|48":[594,639,5,6,0,-6,5],"r|8|49":[600,639,5,6,0,-6,5],"r|8|50":[606,639,5,6,0,-6,5],"r|8|51":[612,639,5,6,0,-6,5],"r|8|52":[618,639,5,6,0,-6,5],"r|8|53":[624,639,5,6,0,-6,5],"r|8|54":[630,639,5,6,0,-6,5],"r|8|55":[636,639,5,6,0,-6,5],"r|8|56":[642,639,5,6,0,-6,5],"r|8|57":[648,639,5,6,0,-6,5],"r|8|58":[292,652,3,4,0,-4,3],"r|8|59":[761,646,3,5,0,-4,3],"r|8|60":[316,646,7,5,0,-5,7],"r|8|61":[0,652,7,4,0,-4,7],"r|8|62":[324,646,7,5,0,-5,7],"r|8|63":[790,639,4,6,0,-6,4],"r|8|64":[570,615,8,7,0,-6,8],"r|8|65":[300,639,6,6,0,-6,5],"r|8|66":[654,639,5,6,0,-6,5],"r|8|67":[307,639,6,6,0,-6,6],"r|8|68":[314,639,6,6,0,-6,6],"r|8|69":[660,639,5,6,0,-6,5],"r|8|70":[666,639,5,6,0,-6,5],"r|8|71":[321,639,6,6,0,-6,6],"r|8|72":[328,639,6,6,0,-6,6],"r|8|73":[905,639,2,6,0,-6,2],"r|8|74":[807,606,3,8,-1,-6,2],"r|8|75":[335,639,6,6,0,-6,5],"r|8|76":[672,639,5,6,0,-6,4],"r|8|77":[45,639,7,6,0,-6,7],"r|8|78":[342,639,6,6,0,-6,6],"r|8|79":[349,639,6,6,0,-6,6],"r|8|80":[678,639,5,6,0,-6,5],"r|8|81":[654,623,6,7,0,-6,6],"r|8|82":[356,639,6,6,0,-6,6],"r|8|83":[684,639,5,6,0,-6,5],"r|8|84":[363,639,6,6,-1,-6,5],"r|8|85":[370,639,6,6,0,-6,6],"r|8|86":[377,639,6,6,0,-6,5],"r|8|87":[883,631,8,6,0,-6,8],"r|8|88":[384,639,6,6,0,-6,5],"r|8|89":[391,639,6,6,-1,-6,5],"r|8|90":[398,639,6,6,0,-6,5],"r|8|91":[471,631,3,7,0,-6,3],"r|8|92":[475,631,3,7,0,-6,3],"r|8|93":[479,631,3,7,0,-6,3],"r|8|94":[53,639,7,6,0,-6,7],"r|8|95":[794,652,6,2,-1,0,4],"r|8|96":[795,639,4,6,0,-6,4],"r|8|97":[134,652,5,4,0,-4,5],"r|8|98":[167,631,5,7,0,-7,5],"r|8|99":[242,652,4,4,0,-4,4],"r|8|100":[173,631,5,7,0,-7,5],"r|8|101":[140,652,5,4,0,-4,5],"r|8|102":[483,631,3,7,0,-7,3],"r|8|103":[690,639,5,6,0,-4,5],"r|8|104":[179,631,5,7,0,-7,5],"r|8|105":[908,639,2,6,0,-6,2],"r|8|106":[811,606,3,8,-1,-6,2],"r|8|107":[185,631,5,7,0,-7,5],"r|8|108":[555,631,2,7,0,-7,2],"r|8|109":[941,646,8,4,0,-4,8],"r|8|110":[146,652,5,4,0,-4,5],"r|8|111":[152,652,5,4,0,-4,5],"r|8|112":[696,639,5,6,0,-4,5],"r|8|113":[702,639,5,6,0,-4,5],"r|8|114":[247,652,4,4,0,-4,3],"r|8|115":[252,652,4,4,0,-4,4],"r|8|116":[765,646,3,5,0,-5,3],"r|8|117":[158,652,5,4,0,-4,5],"r|8|118":[164,652,5,4,0,-4,5],"r|8|119":[8,652,7,4,0,-4,7],"r|8|120":[170,652,5,4,0,-4,5],"r|8|121":[708,639,5,6,0,-4,5],"r|8|122":[257,652,4,4,0,-4,4],"r|8|123":[191,631,5,7,0,-6,5],"r|8|124":[815,606,3,8,0,-6,3],"r|8|125":[197,631,5,7,0,-6,5],"r|8|126":[16,652,7,4,0,-4,7],"r|8|183":[626,652,3,3,0,-3,3],"r|8|8212":[768,652,8,2,0,-2,8],"r|8|8211":[845,652,4,2,0,-2,4],"r|8|8216":[874,639,3,6,0,-6,3],"r|8|8217":[878,639,3,6,0,-6,3],"r|8|8220":[800,639,4,6,0,-6,4],"r|8|8221":[805,639,4,6,0,-6,4],"r|8|215":[332,646,7,5,0,-5,7],"r|8|176":[810,639,4,6,0,-6,4],"r|8|177":[61,639,7,6,0,-6,7],"r|8|8230":[933,652,8,1,0,-1,8],"r|8|8594":[24,652,7,4,0,-4,7],"r|8|8722":[498,652,7,3,0,-3,7],"r|9|32":[0,0,0,0,0,0,3],"r|9|33":[359,631,4,7,0,-7,4],"r|9|34":[364,631,4,7,0,-7,4],"r|9|35":[579,615,8,7,0,-7,8],"r|9|36":[436,606,6,8,0,-7,6],"r|9|37":[300,615,9,7,0,-7,9],"r|9|38":[62,623,7,7,0,-7,7],"r|9|39":[558,631,2,7,0,-7,2],"r|9|40":[687,606,4,8,0,-8,4],"r|9|41":[692,606,4,8,0,-8,4],"r|9|42":[203,631,5,7,0,-7,4],"r|9|43":[137,646,8,5,0,-5,8],"r|9|44":[884,652,3,2,0,-1,3],"r|9|45":[630,652,3,3,0,-3,3],"r|9|46":[951,652,3,1,0,-1,3],"r|9|47":[369,631,4,7,0,-7,3],"r|9|48":[661,623,6,7,0,-7,6],"r|9|49":[668,623,6,7,0,-7,6],"r|9|50":[675,623,6,7,0,-7,6],"r|9|51":[682,623,6,7,0,-7,6],"r|9|52":[689,623,6,7,0,-7,6],"r|9|53":[696,623,6,7,0,-7,6],"r|9|54":[703,623,6,7,0,-7,6],"r|9|55":[710,623,6,7,0,-7,6],"r|9|56":[717,623,6,7,0,-7,6],"r|9|57":[724,623,6,7,0,-7,6],"r|9|58":[769,646,3,5,0,-5,3],"r|9|59":[882,639,3,6,0,-5,3],"r|9|60":[146,646,8,5,0,-5,8],"r|9|61":[950,646,8,4,0,-4,8],"r|9|62":[155,646,8,5,0,-5,8],"r|9|63":[209,631,5,7,0,-7,5],"r|9|64":[512,597,9,8,0,-6,9],"r|9|65":[70,623,7,7,0,-7,6],"r|9|66":[731,623,6,7,0,-7,6],"r|9|67":[738,623,6,7,0,-7,6],"r|9|68":[78,623,7,7,0,-7,7],"r|9|69":[745,623,6,7,0,-7,6],"r|9|70":[215,631,5,7,0,-7,5],"r|9|71":[86,623,7,7,0,-7,7],"r|9|72":[94,623,7,7,0,-7,7],"r|9|73":[487,631,3,7,0,-7,3],"r|9|74":[848,587,4,9,-1,-7,3],"r|9|75":[102,623,7,7,0,-7,6],"r|9|76":[221,631,5,7,0,-7,5],"r|9|77":[588,615,8,7,0,-7,8],"r|9|78":[110,623,7,7,0,-7,7],"r|9|79":[118,623,7,7,0,-7,7],"r|9|80":[752,623,6,7,0,-7,5],"r|9|81":[180,606,7,8,0,-7,7],"r|9|82":[759,623,6,7,0,-7,6],"r|9|83":[766,623,6,7,0,-7,6],"r|9|84":[126,623,7,7,-1,-7,6],"r|9|85":[134,623,7,7,0,-7,7],"r|9|86":[142,623,7,7,0,-7,6],"r|9|87":[310,615,9,7,0,-7,9],"r|9|88":[773,623,6,7,0,-7,6],"r|9|89":[150,623,7,7,-1,-7,6],"r|9|90":[780,623,6,7,0,-7,6],"r|9|91":[697,606,4,8,0,-7,4],"r|9|92":[374,631,4,7,0,-7,3],"r|9|93":[702,606,4,8,0,-7,4],"r|9|94":[597,615,8,7,0,-7,8],"r|9|95":[801,652,6,2,-1,0,4],"r|9|96":[227,631,5,7,0,-7,4],"r|9|97":[460,646,6,5,0,-5,6],"r|9|98":[443,606,6,8,0,-8,6],"r|9|99":[642,646,5,5,0,-5,5],"r|9|100":[450,606,6,8,0,-8,6],"r|9|101":[467,646,6,5,0,-5,6],"r|9|102":[707,606,4,8,0,-8,3],"r|9|103":[787,623,6,7,0,-5,6],"r|9|104":[457,606,6,8,0,-8,6],"r|9|105":[491,631,3,7,0,-7,2],"r|9|106":[853,587,4,9,-1,-7,2],"r|9|107":[464,606,6,8,0,-8,5],"r|9|108":[819,606,3,8,0,-8,2],"r|9|109":[67,646,9,5,0,-5,9],"r|9|110":[474,646,6,5,0,-5,6],"r|9|111":[481,646,6,5,0,-5,6],"r|9|112":[794,623,6,7,0,-5,6],"r|9|113":[801,623,6,7,0,-5,6],"r|9|114":[726,646,4,5,0,-5,4],"r|9|115":[648,646,5,5,0,-5,5],"r|9|116":[815,639,4,6,0,-6,4],"r|9|117":[488,646,6,5,0,-5,6],"r|9|118":[495,646,6,5,0,-5,5],"r|9|119":[340,646,7,5,0,-5,7],"r|9|120":[502,646,6,5,0,-5,5],"r|9|121":[808,623,6,7,0,-5,5],"r|9|122":[654,646,5,5,0,-5,5],"r|9|123":[471,606,6,8,0,-7,6],"r|9|124":[963,587,3,9,0,-7,3],"r|9|125":[478,606,6,8,0,-7,6],"r|9|126":[164,646,8,5,0,-5,8],"r|9|183":[296,652,3,4,0,-4,3],"r|9|8212":[424,652,9,3,0,-3,9],"r|9|8211":[574,652,5,3,0,-3,4],"r|9|8216":[495,631,3,7,0,-7,3],"r|9|8217":[499,631,3,7,0,-7,3],"r|9|8220":[233,631,5,7,0,-7,5],"r|9|8221":[239,631,5,7,0,-7,5],"r|9|215":[173,646,8,5,0,-5,8],"r|9|176":[245,631,5,7,0,-7,4],"r|9|177":[892,631,8,6,0,-6,8],"r|9|8230":[923,652,9,1,0,-1,9],"r|9|8594":[182,646,8,5,0,-5,8],"r|9|8722":[444,652,8,3,0,-3,8],"r|10|32":[0,0,0,0,0,0,3],"r|10|33":[379,631,4,7,0,-7,4],"r|10|34":[251,631,5,7,0,-7,5],"r|10|35":[606,615,8,7,0,-7,8],"r|10|36":[485,606,6,8,0,-7,6],"r|10|37":[124,615,10,7,0,-7,10],"r|10|38":[615,615,8,7,0,-7,8],"r|10|39":[503,631,3,7,0,-7,3],"r|10|40":[858,587,4,9,0,-8,4],"r|10|41":[863,587,4,9,0,-8,4],"r|10|42":[257,631,5,7,0,-7,5],"r|10|43":[624,615,8,7,0,-7,8],"r|10|44":[888,652,3,2,0,-1,3],"r|10|45":[592,652,4,3,0,-3,4],"r|10|46":[955,652,3,1,0,-1,3],"r|10|47":[712,606,4,8,0,-7,3],"r|10|48":[815,623,6,7,0,-7,6],"r|10|49":[822,623,6,7,0,-7,6],"r|10|50":[829,623,6,7,0,-7,6],"r|10|51":[836,623,6,7,0,-7,6],"r|10|52":[843,623,6,7,0,-7,6],"r|10|53":[850,623,6,7,0,-7,6],"r|10|54":[857,623,6,7,0,-7,6],"r|10|55":[864,623,6,7,0,-7,6],"r|10|56":[871,623,6,7,0,-7,6],"r|10|57":[878,623,6,7,0,-7,6],"r|10|58":[773,646,3,5,0,-5,3],"r|10|59":[886,639,3,6,0,-5,3],"r|10|60":[901,631,8,6,0,-6,8],"r|10|61":[191,646,8,5,0,-5,8],"r|10|62":[910,631,8,6,0,-6,8],"r|10|63":[263,631,5,7,0,-7,5],"r|10|64":[168,577,10,9,0,-7,10],"r|10|65":[158,623,7,7,0,-7,7],"r|10|66":[166,623,7,7,0,-7,7],"r|10|67":[174,623,7,7,0,-7,7],"r|10|68":[633,615,8,7,0,-7,8],"r|10|69":[885,623,6,7,0,-7,6],"r|10|70":[892,623,6,7,0,-7,6],"r|10|71":[642,615,8,7,0,-7,8],"r|10|72":[651,615,8,7,0,-7,8],"r|10|73":[507,631,3,7,0,-7,3],"r|10|74":[868,587,4,9,-1,-7,3],"r|10|75":[182,623,7,7,0,-7,7],"r|10|76":[899,623,6,7,0,-7,6],"r|10|77":[320,615,9,7,0,-7,9],"r|10|78":[190,623,7,7,0,-7,7],"r|10|79":[660,615,8,7,0,-7,8],"r|10|80":[906,623,6,7,0,-7,6],"r|10|81":[832,597,8,8,0,-7,8],"r|10|82":[198,623,7,7,0,-7,7],"r|10|83":[913,623,6,7,0,-7,6],"r|10|84":[669,615,8,7,-1,-7,6],"r|10|85":[206,623,7,7,0,-7,7],"r|10|86":[214,623,7,7,0,-7,7],"r|10|87":[135,615,10,7,0,-7,10],"r|10|88":[222,623,7,7,0,-7,7],"r|10|89":[678,615,8,7,-1,-7,6],"r|10|90":[230,623,7,7,0,-7,7],"r|10|91":[873,587,4,9,0,-8,4],"r|10|92":[717,606,4,8,0,-7,3],"r|10|93":[878,587,4,9,0,-8,4],"r|10|94":[687,615,8,7,0,-7,8],"r|10|95":[786,652,7,2,-1,0,5],"r|10|96":[639,606,5,8,0,-8,5],"r|10|97":[509,646,6,5,0,-5,6],"r|10|98":[492,606,6,8,0,-8,6],"r|10|99":[516,646,6,5,0,-5,6],"r|10|100":[499,606,6,8,0,-8,6],"r|10|101":[523,646,6,5,0,-5,6],"r|10|102":[722,606,4,8,0,-8,4],"r|10|103":[920,623,6,7,0,-5,6],"r|10|104":[506,606,6,8,0,-8,6],"r|10|105":[823,606,3,8,0,-8,3],"r|10|106":[548,566,4,10,-1,-8,3],"r|10|107":[513,606,6,8,0,-8,6],"r|10|108":[827,606,3,8,0,-8,3],"r|10|109":[12,646,10,5,0,-5,10],"r|10|110":[530,646,6,5,0,-5,6],"r|10|111":[537,646,6,5,0,-5,6],"r|10|112":[927,623,6,7,0,-5,6],"r|10|113":[934,623,6,7,0,-5,6],"r|10|114":[660,646,5,5,0,-5,4],"r|10|115":[666,646,5,5,0,-5,5],"r|10|116":[384,631,4,7,0,-7,4],"r|10|117":[544,646,6,5,0,-5,6],"r|10|118":[551,646,6,5,0,-5,6],"r|10|119":[200,646,8,5,0,-5,8],"r|10|120":[558,646,6,5,0,-5,6],"r|10|121":[941,623,6,7,0,-5,6],"r|10|122":[672,646,5,5,0,-5,5],"r|10|123":[610,587,6,9,0,-8,6],"r|10|124":[623,566,3,10,0,-8,3],"r|10|125":[617,587,6,9,0,-8,6],"r|10|126":[209,646,8,5,0,-5,8],"r|10|183":[300,652,3,4,0,-4,3],"r|10|8212":[413,652,10,3,0,-3,10],"r|10|8211":[580,652,5,3,0,-3,5],"r|10|8216":[511,631,3,7,0,-7,3],"r|10|8217":[515,631,3,7,0,-7,3],"r|10|8220":[269,631,5,7,0,-7,5],"r|10|8221":[275,631,5,7,0,-7,5],"r|10|215":[919,631,8,6,0,-6,8],"r|10|176":[281,631,5,7,0,-7,5],"r|10|177":[928,631,8,6,0,-6,8],"r|10|8230":[912,652,10,1,0,-1,10],"r|10|8594":[937,631,8,6,0,-6,8],"r|10|8722":[959,646,8,4,0,-4,8],"r|11|32":[0,0,0,0,0,0,4],"r|11|33":[727,606,4,8,0,-8,4],"r|11|34":[645,606,5,8,0,-8,5],"r|11|35":[522,597,9,8,0,-8,9],"r|11|36":[368,566,7,10,0,-8,7],"r|11|37":[391,597,10,8,0,-8,10],"r|11|38":[532,597,9,8,0,-8,9],"r|11|39":[831,606,3,8,0,-8,3],"r|11|40":[553,566,4,10,0,-9,4],"r|11|41":[558,566,4,10,0,-9,4],"r|11|42":[520,606,6,8,0,-8,6],"r|11|43":[330,615,9,7,0,-7,9],"r|11|44":[850,652,4,2,0,-1,4],"r|11|45":[262,652,4,4,0,-4,4],"r|11|46":[942,652,4,1,0,-1,4],"r|11|47":[883,587,4,9,0,-8,4],"r|11|48":[188,606,7,8,0,-8,7],"r|11|49":[196,606,7,8,0,-8,7],"r|11|50":[204,606,7,8,0,-8,7],"r|11|51":[212,606,7,8,0,-8,7],"r|11|52":[220,606,7,8,0,-8,7],"r|11|53":[228,606,7,8,0,-8,7],"r|11|54":[236,606,7,8,0,-8,7],"r|11|55":[244,606,7,8,0,-8,7],"r|11|56":[252,606,7,8,0,-8,7],"r|11|57":[260,606,7,8,0,-8,7],"r|11|58":[820,639,4,6,0,-6,4],"r|11|59":[389,631,4,7,0,-6,4],"r|11|60":[804,631,9,6,0,-6,9],"r|11|61":[77,646,9,5,0,-5,9],"r|11|62":[814,631,9,6,0,-6,9],"r|11|63":[527,606,6,8,0,-8,6],"r|11|64":[879,554,11,10,0,-8,11],"r|11|65":[841,597,8,8,0,-8,8],"r|11|66":[850,597,8,8,0,-8,8],"r|11|67":[859,597,8,8,0,-8,8],"r|11|68":[868,597,8,8,0,-8,8],"r|11|69":[268,606,7,8,0,-8,7],"r|11|70":[534,606,6,8,0,-8,6],"r|11|71":[542,597,9,8,0,-8,9],"r|11|72":[877,597,8,8,0,-8,8],"r|11|73":[835,606,3,8,0,-8,3],"r|11|74":[563,566,4,10,-1,-8,3],"r|11|75":[886,597,8,8,0,-8,7],"r|11|76":[276,606,7,8,0,-8,6],"r|11|77":[552,597,9,8,0,-8,9],"r|11|78":[895,597,8,8,0,-8,8],"r|11|79":[562,597,9,8,0,-8,9],"r|11|80":[284,606,7,8,0,-8,7],"r|11|81":[531,577,9,9,0,-8,9],"r|11|82":[904,597,8,8,0,-8,8],"r|11|83":[292,606,7,8,0,-8,7],"r|11|84":[913,597,8,8,-1,-8,7],"r|11|85":[922,597,8,8,0,-8,8],"r|11|86":[931,597,8,8,0,-8,8],"r|11|87":[211,597,11,8,0,-8,11],"r|11|88":[940,597,8,8,0,-8,8],"r|11|89":[949,597,8,8,-1,-8,7],"r|11|90":[958,597,8,8,0,-8,8],"r|11|91":[568,566,4,10,0,-8,4],"r|11|92":[888,587,4,9,0,-8,4],"r|11|93":[573,566,4,10,0,-8,4],"r|11|94":[572,597,9,8,0,-8,9],"r|11|95":[506,652,7,3,-1,0,6],"r|11|96":[624,587,6,9,0,-9,6],"r|11|97":[69,639,7,6,0,-6,7],"r|11|98":[450,587,7,9,0,-9,7],"r|11|99":[405,639,6,6,0,-6,6],"r|11|100":[458,587,7,9,0,-9,7],"r|11|101":[77,639,7,6,0,-6,7],"r|11|102":[722,587,5,9,0,-9,4],"r|11|103":[300,606,7,8,0,-6,7],"r|11|104":[466,587,7,9,0,-9,7],"r|11|105":[839,606,3,8,0,-8,3],"r|11|106":[578,566,4,10,-1,-8,3],"r|11|107":[474,587,7,9,0,-9,6],"r|11|108":[967,587,3,9,0,-9,3],"r|11|109":[689,631,11,6,0,-6,11],"r|11|110":[85,639,7,6,0,-6,7],"r|11|111":[93,639,7,6,0,-6,7],"r|11|112":[308,606,7,8,0,-6,7],"r|11|113":[316,606,7,8,0,-6,7],"r|11|114":[714,639,5,6,0,-6,5],"r|11|115":[412,639,6,6,0,-6,6],"r|11|116":[651,606,5,8,0,-8,4],"r|11|117":[101,639,7,6,0,-6,7],"r|11|118":[109,639,7,6,0,-6,7],"r|11|119":[824,631,9,6,0,-6,9],"r|11|120":[117,639,7,6,0,-6,7],"r|11|121":[324,606,7,8,0,-6,7],"r|11|122":[419,639,6,6,0,-6,6],"r|11|123":[376,566,7,10,0,-8,7],"r|11|124":[470,554,4,11,0,-8,4],"r|11|125":[384,566,7,10,0,-8,7],"r|11|126":[87,646,9,5,0,-5,9],"r|11|183":[731,646,4,5,0,-5,4],"r|11|8212":[401,652,11,3,0,-3,11],"r|11|8211":[546,652,6,3,0,-3,6],"r|11|8216":[732,606,4,8,0,-8,4],"r|11|8217":[737,606,4,8,0,-8,4],"r|11|8220":[541,606,6,8,0,-8,6],"r|11|8221":[548,606,6,8,0,-8,6],"r|11|215":[340,615,9,7,0,-7,9],"r|11|176":[555,606,6,8,0,-8,6],"r|11|177":[350,615,9,7,0,-7,9],"r|11|8230":[900,652,11,1,0,-1,11],"r|11|8594":[834,631,9,6,0,-6,9],"r|11|8722":[901,646,9,4,0,-4,9],"r|12|32":[0,0,0,0,0,0,4],"r|12|33":[728,587,5,9,0,-9,5],"r|12|34":[631,587,6,9,0,-9,6],"r|12|35":[402,597,10,8,0,-8,10],"r|12|36":[100,554,8,11,0,-9,8],"r|12|37":[1005,566,11,9,0,-9,11],"r|12|38":[541,577,9,9,0,-9,9],"r|12|39":[971,587,3,9,0,-9,3],"r|12|40":[344,554,5,11,0,-10,5],"r|12|41":[350,554,5,11,0,-10,5],"r|12|42":[638,587,6,9,0,-9,6],"r|12|43":[146,615,10,7,0,-7,10],"r|12|44":[597,652,4,3,0,-2,4],"r|12|45":[267,652,4,4,0,-4,4],"r|12|46":[855,652,4,2,0,-2,4],"r|12|47":[482,566,5,10,0,-9,4],"r|12|48":[1001,577,8,9,0,-9,8],"r|12|49":[1010,577,8,9,0,-9,8],"r|12|50":[0,587,8,9,0,-9,8],"r|12|51":[9,587,8,9,0,-9,8],"r|12|52":[18,587,8,9,0,-9,8],"r|12|53":[27,587,8,9,0,-9,8],"r|12|54":[36,587,8,9,0,-9,8],"r|12|55":[45,587,8,9,0,-9,8],"r|12|56":[54,587,8,9,0,-9,8],"r|12|57":[63,587,8,9,0,-9,8],"r|12|58":[825,639,4,6,0,-6,4],"r|12|59":[394,631,4,7,0,-6,4],"r|12|60":[157,615,10,7,0,-7,10],"r|12|61":[23,646,10,5,0,-5,10],"r|12|62":[168,615,10,7,0,-7,10],"r|12|63":[645,587,6,9,0,-9,6],"r|12|64":[126,542,12,11,0,-8,12],"r|12|65":[551,577,9,9,0,-9,8],"r|12|66":[72,587,8,9,0,-9,8],"r|12|67":[81,587,8,9,0,-9,8],"r|12|68":[561,577,9,9,0,-9,9],"r|12|69":[90,587,8,9,0,-9,8],"r|12|70":[482,587,7,9,0,-9,7],"r|12|71":[571,577,9,9,0,-9,9],"r|12|72":[581,577,9,9,0,-9,9],"r|12|73":[893,587,4,9,0,-9,4],"r|12|74":[356,554,5,11,-1,-9,4],"r|12|75":[591,577,9,9,0,-9,8],"r|12|76":[490,587,7,9,0,-9,7],"r|12|77":[179,577,10,9,0,-9,10],"r|12|78":[601,577,9,9,0,-9,9],"r|12|79":[611,577,9,9,0,-9,9],"r|12|80":[498,587,7,9,0,-9,7],"r|12|81":[1010,542,9,11,0,-9,9],"r|12|82":[99,587,8,9,0,-9,8],"r|12|83":[108,587,8,9,0,-9,8],"r|12|84":[621,577,9,9,-1,-9,7],"r|12|85":[631,577,9,9,0,-9,9],"r|12|86":[641,577,9,9,0,-9,8],"r|12|87":[953,566,12,9,0,-9,12],"r|12|88":[117,587,8,9,0,-9,8],"r|12|89":[651,577,9,9,-1,-9,7],"r|12|90":[126,587,8,9,0,-9,8],"r|12|91":[362,554,5,11,0,-9,5],"r|12|92":[488,566,5,10,0,-9,4],"r|12|93":[368,554,5,11,0,-9,5],"r|12|94":[190,577,10,9,0,-9,10],"r|12|95":[453,652,8,3,-1,0,6],"r|12|96":[440,566,6,10,0,-10,6],"r|12|97":[238,623,7,7,0,-7,7],"r|12|98":[224,566,8,10,0,-10,8],"r|12|99":[246,623,7,7,0,-7,7],"r|12|100":[233,566,8,10,0,-10,8],"r|12|101":[254,623,7,7,0,-7,7],"r|12|102":[494,566,5,10,0,-10,4],"r|12|103":[242,566,8,10,0,-7,8],"r|12|104":[251,566,8,10,0,-10,8],"r|12|105":[975,587,3,9,0,-9,3],"r|12|106":[589,529,4,12,-1,-9,3],"r|12|107":[392,566,7,10,0,-10,7],"r|12|108":[627,566,3,10,0,-10,3],"r|12|109":[14,615,12,7,0,-7,12],"r|12|110":[696,615,8,7,0,-7,8],"r|12|111":[262,623,7,7,0,-7,7],"r|12|112":[260,566,8,10,0,-7,8],"r|12|113":[269,566,8,10,0,-7,8],"r|12|114":[287,631,5,7,0,-7,5],"r|12|115":[948,623,6,7,0,-7,6],"r|12|116":[734,587,5,9,0,-9,5],"r|12|117":[705,615,8,7,0,-7,8],"r|12|118":[270,623,7,7,0,-7,7],"r|12|119":[179,615,10,7,0,-7,10],"r|12|120":[278,623,7,7,0,-7,7],"r|12|121":[400,566,7,10,0,-7,7],"r|12|122":[955,623,6,7,0,-7,6],"r|12|123":[109,554,8,11,0,-9,8],"r|12|124":[594,529,4,12,0,-9,4],"r|12|125":[118,554,8,11,0,-9,8],"r|12|126":[749,631,10,6,0,-6,10],"r|12|183":[736,646,4,5,0,-5,4],"r|12|8212":[818,646,12,4,0,-4,12],"r|12|8211":[64,652,6,4,0,-4,6],"r|12|8216":[898,587,4,9,0,-9,4],"r|12|8217":[903,587,4,9,0,-9,4],"r|12|8220":[652,587,6,9,0,-9,6],"r|12|8221":[659,587,6,9,0,-9,6],"r|12|215":[190,615,10,7,0,-7,10],"r|12|176":[666,587,6,9,0,-9,6],"r|12|177":[201,615,10,7,0,-7,10],"r|12|8230":[709,652,12,2,0,-2,12],"r|12|8594":[760,631,10,6,0,-6,10],"r|12|8722":[868,646,10,4,0,-4,10],"r|13|32":[0,0,0,0,0,0,4],"r|13|33":[740,587,5,9,0,-9,5],"r|13|34":[673,587,6,9,0,-9,6],"r|13|35":[891,554,11,10,0,-10,11],"r|13|36":[127,554,8,11,0,-9,8],"r|13|37":[966,566,12,9,0,-9,12],"r|13|38":[201,577,10,9,0,-9,10],"r|13|39":[908,587,4,9,0,-9,4],"r|13|40":[559,529,5,12,0,-11,5],"r|13|41":[565,529,5,12,0,-11,5],"r|13|42":[506,587,7,9,0,-9,6],"r|13|43":[0,577,11,9,0,-9,11],"r|13|44":[602,652,4,3,0,-2,4],"r|13|45":[176,652,5,4,0,-4,5],"r|13|46":[860,652,4,2,0,-2,4],"r|13|47":[374,554,5,11,0,-9,4],"r|13|48":[135,587,8,9,0,-9,8],"r|13|49":[144,587,8,9,0,-9,8],"r|13|50":[153,587,8,9,0,-9,8],"r|13|51":[162,587,8,9,0,-9,8],"r|13|52":[171,587,8,9,0,-9,8],"r|13|53":[180,587,8,9,0,-9,8],"r|13|54":[189,587,8,9,0,-9,8],"r|13|55":[198,587,8,9,0,-9,8],"r|13|56":[207,587,8,9,0,-9,8],"r|13|57":[216,587,8,9,0,-9,8],"r|13|58":[399,631,4,7,0,-7,4],"r|13|59":[742,606,4,8,0,-7,4],"r|13|60":[223,597,11,8,0,-8,11],"r|13|61":[701,631,11,6,0,-6,11],"r|13|62":[235,597,11,8,0,-8,11],"r|13|63":[514,587,7,9,0,-9,7],"r|13|64":[952,529,13,11,0,-9,13],"r|13|65":[661,577,9,9,0,-9,9],"r|13|66":[671,577,9,9,0,-9,9],"r|13|67":[681,577,9,9,0,-9,9],"r|13|68":[212,577,10,9,0,-9,10],"r|13|69":[225,587,8,9,0,-9,8],"r|13|70":[522,587,7,9,0,-9,7],"r|13|71":[223,577,10,9,0,-9,10],"r|13|72":[234,577,10,9,0,-9,10],"r|13|73":[913,587,4,9,0,-9,4],"r|13|74":[571,529,5,12,-1,-9,4],"r|13|75":[691,577,9,9,0,-9,9],"r|13|76":[234,587,8,9,0,-9,7],"r|13|77":[12,577,11,9,0,-9,11],"r|13|78":[245,577,10,9,0,-9,10],"r|13|79":[256,577,10,9,0,-9,10],"r|13|80":[243,587,8,9,0,-9,8],"r|13|81":[559,542,10,11,0,-9,10],"r|13|82":[701,577,9,9,0,-9,9],"r|13|83":[252,587,8,9,0,-9,8],"r|13|84":[711,577,9,9,-1,-9,8],"r|13|85":[267,577,10,9,0,-9,10],"r|13|86":[721,577,9,9,0,-9,9],"r|13|87":[785,566,13,9,0,-9,13],"r|13|88":[731,577,9,9,0,-9,9],"r|13|89":[741,577,9,9,-1,-9,8],"r|13|90":[751,577,9,9,0,-9,9],"r|13|91":[577,529,5,12,0,-10,5],"r|13|92":[380,554,5,11,0,-9,4],"r|13|93":[583,529,5,12,0,-10,5],"r|13|94":[24,577,11,9,0,-9,11],"r|13|95":[462,652,8,3,-1,0,6],"r|13|96":[408,566,7,10,0,-10,6],"r|13|97":[714,615,8,7,0,-7,8],"r|13|98":[136,554,8,11,0,-11,8],"r|13|99":[286,623,7,7,0,-7,7],"r|13|100":[145,554,8,11,0,-11,8],"r|13|101":[723,615,8,7,0,-7,8],"r|13|102":[386,554,5,11,0,-11,5],"r|13|103":[278,566,8,10,0,-7,8],"r|13|104":[154,554,8,11,0,-11,8],"r|13|105":[583,566,4,10,0,-10,4],"r|13|106":[898,515,5,13,-1,-10,4],"r|13|107":[163,554,8,11,0,-11,8],"r|13|108":[475,554,4,11,0,-11,4],"r|13|109":[956,606,13,7,0,-7,13],"r|13|110":[732,615,8,7,0,-7,8],"r|13|111":[741,615,8,7,0,-7,8],"r|13|112":[287,566,8,10,0,-7,8],"r|13|113":[296,566,8,10,0,-7,8],"r|13|114":[962,623,6,7,0,-7,5],"r|13|115":[294,623,7,7,0,-7,7],"r|13|116":[746,587,5,9,0,-9,5],"r|13|117":[750,615,8,7,0,-7,8],"r|13|118":[759,615,8,7,0,-7,8],"r|13|119":[40,615,11,7,0,-7,11],"r|13|120":[768,615,8,7,0,-7,8],"r|13|121":[305,566,8,10,0,-7,8],"r|13|122":[302,623,7,7,0,-7,7],"r|13|123":[460,529,8,12,0,-10,8],"r|13|124":[934,515,4,13,0,-10,4],"r|13|125":[469,529,8,12,0,-10,8],"r|13|126":[713,631,11,6,0,-6,11],"r|13|183":[741,646,4,5,0,-5,4],"r|13|8212":[804,646,13,4,0,-4,13],"r|13|8211":[32,652,7,4,0,-4,6],"r|13|8216":[918,587,4,9,0,-9,4],"r|13|8217":[923,587,4,9,0,-9,4],"r|13|8220":[530,587,7,9,0,-9,7],"r|13|8221":[538,587,7,9,0,-9,7],"r|13|215":[247,597,11,8,0,-8,11],"r|13|176":[546,587,7,9,0,-9,6],"r|13|177":[259,597,11,8,0,-8,11],"r|13|8230":[681,652,13,2,0,-2,13],"r|13|8594":[52,615,11,7,0,-7,11],"r|13|8722":[999,639,11,5,0,-5,11],"r|15|32":[0,0,0,0,0,0,5],"r|15|33":[302,554,6,11,0,-11,6],"r|15|34":[262,554,7,11,0,-11,7],"r|15|35":[966,529,13,11,0,-11,13],"r|15|36":[72,500,10,14,0,-12,10],"r|15|37":[937,529,14,11,0,-11,14],"r|15|38":[139,542,12,11,0,-11,12],"r|15|39":[480,554,4,11,0,-11,4],"r|15|40":[849,515,6,13,0,-11,6],"r|15|41":[856,515,6,13,0,-11,6],"r|15|42":[172,554,8,11,0,-11,8],"r|15|43":[799,566,13,9,0,-9,13],"r|15|44":[182,652,5,4,0,-2,5],"r|15|45":[678,646,5,5,0,-5,5],"r|15|46":[815,652,5,2,0,-2,5],"r|15|47":[496,529,6,12,0,-11,5],"r|15|48":[570,542,10,11,0,-11,10],"r|15|49":[581,542,10,11,0,-11,10],"r|15|50":[592,542,10,11,0,-11,10],"r|15|51":[603,542,10,11,0,-11,10],"r|15|52":[614,542,10,11,0,-11,10],"r|15|53":[625,542,10,11,0,-11,10],"r|15|54":[636,542,10,11,0,-11,10],"r|15|55":[647,542,10,11,0,-11,10],"r|15|56":[658,542,10,11,0,-11,10],"r|15|57":[669,542,10,11,0,-11,10],"r|15|58":[657,606,5,8,0,-8,5],"r|15|59":[500,566,5,10,0,-8,5],"r|15|60":[813,566,13,9,0,-9,13],"r|15|61":[970,606,13,7,0,-7,13],"r|15|62":[827,566,13,9,0,-9,13],"r|15|63":[181,554,8,11,0,-11,8],"r|15|64":[627,500,15,13,0,-11,15],"r|15|65":[295,542,11,11,0,-11,10],"r|15|66":[680,542,10,11,0,-11,10],"r|15|67":[691,542,10,11,0,-11,10],"r|15|68":[152,542,12,11,0,-11,12],"r|15|69":[0,554,9,11,0,-11,9],"r|15|70":[10,554,9,11,0,-11,9],"r|15|71":[165,542,12,11,0,-11,12],"r|15|72":[307,542,11,11,0,-11,11],"r|15|73":[485,554,4,11,0,-11,4],"r|15|74":[193,500,5,14,-1,-11,4],"r|15|75":[319,542,11,11,0,-11,10],"r|15|76":[20,554,9,11,0,-11,8],"r|15|77":[980,529,13,11,0,-11,13],"r|15|78":[331,542,11,11,0,-11,11],"r|15|79":[178,542,12,11,0,-11,12],"r|15|80":[30,554,9,11,0,-11,9],"r|15|81":[336,515,12,13,0,-11,12],"r|15|82":[702,542,10,11,0,-11,10],"r|15|83":[713,542,10,11,0,-11,10],"r|15|84":[343,542,11,11,-1,-11,9],"r|15|85":[355,542,11,11,0,-11,11],"r|15|86":[367,542,11,11,0,-11,10],"r|15|87":[793,529,15,11,0,-11,15],"r|15|88":[724,542,10,11,0,-11,10],"r|15|89":[379,542,11,11,-1,-11,9],"r|15|90":[735,542,10,11,0,-11,10],"r|15|91":[863,515,6,13,0,-11,6],"r|15|92":[503,529,6,12,0,-11,5],"r|15|93":[870,515,6,13,0,-11,6],"r|15|94":[994,529,13,11,0,-11,13],"r|15|95":[911,646,9,4,-1,0,8],"r|15|96":[478,529,8,12,0,-12,8],"r|15|97":[582,597,9,8,0,-8,9],"r|15|98":[746,542,10,11,0,-11,10],"r|15|99":[967,597,8,8,0,-8,8],"r|15|100":[757,542,10,11,0,-11,10],"r|15|101":[592,597,9,8,0,-8,9],"r|15|102":[309,554,6,11,0,-11,5],"r|15|103":[768,542,10,11,0,-8,10],"r|15|104":[779,542,10,11,0,-11,10],"r|15|105":[490,554,4,11,0,-11,4],"r|15|106":[199,500,5,14,-1,-11,4],"r|15|107":[40,554,9,11,0,-11,9],"r|15|108":[495,554,4,11,0,-11,4],"r|15|109":[96,597,15,8,0,-8,15],"r|15|110":[413,597,10,8,0,-8,10],"r|15|111":[602,597,9,8,0,-8,9],"r|15|112":[790,542,10,11,0,-8,10],"r|15|113":[801,542,10,11,0,-8,10],"r|15|114":[332,606,7,8,0,-8,6],"r|15|115":[976,597,8,8,0,-8,8],"r|15|116":[447,566,6,10,0,-10,6],"r|15|117":[424,597,10,8,0,-8,10],"r|15|118":[612,597,9,8,0,-8,9],"r|15|119":[185,597,12,8,0,-8,12],"r|15|120":[622,597,9,8,0,-8,9],"r|15|121":[50,554,9,11,0,-8,9],"r|15|122":[985,597,8,8,0,-8,8],"r|15|123":[83,500,10,14,0,-11,10],"r|15|124":[257,483,5,15,0,-11,5],"r|15|125":[94,500,10,14,0,-11,10],"r|15|126":[984,606,13,7,0,-7,13],"r|15|183":[720,639,5,6,0,-6,5],"r|15|8212":[941,639,15,5,0,-5,15],"r|15|8211":[218,646,8,5,0,-5,8],"r|15|8216":[392,554,5,11,0,-11,5],"r|15|8217":[398,554,5,11,0,-11,5],"r|15|8220":[190,554,8,11,0,-11,8],"r|15|8221":[199,554,8,11,0,-11,8],"r|15|215":[841,566,13,9,0,-9,13],"r|15|176":[208,554,8,11,0,-11,8],"r|15|177":[730,554,13,10,0,-10,13],"r|15|8230":[665,652,15,2,0,-2,15],"r|15|8594":[143,597,13,8,0,-8,13],"r|15|8722":[957,639,13,5,0,-5,13],"r|18|32":[0,0,0,0,0,0,6],"r|18|33":[761,515,7,13,0,-13,7],"r|18|34":[743,515,8,13,0,-13,8],"r|18|35":[699,483,15,14,0,-14,15],"r|18|36":[130,448,11,17,0,-14,11],"r|18|37":[557,500,17,13,0,-13,17],"r|18|38":[835,500,14,13,0,-13,14],"r|18|39":[904,515,5,13,0,-13,5],"r|18|40":[0,483,7,16,0,-14,7],"r|18|41":[8,483,7,16,0,-14,7],"r|18|42":[663,515,9,13,0,-13,9],"r|18|43":[115,529,15,12,0,-12,15],"r|18|44":[71,652,6,4,0,-2,6],"r|18|45":[125,639,7,6,0,-6,6],"r|18|46":[808,652,6,2,0,-2,6],"r|18|47":[225,483,7,15,0,-13,6],"r|18|48":[440,515,11,13,0,-13,11],"r|18|49":[452,515,11,13,0,-13,11],"r|18|50":[464,515,11,13,0,-13,11],"r|18|51":[476,515,11,13,0,-13,11],"r|18|52":[488,515,11,13,0,-13,11],"r|18|53":[500,515,11,13,0,-13,11],"r|18|54":[512,515,11,13,0,-13,11],"r|18|55":[524,515,11,13,0,-13,11],"r|18|56":[536,515,11,13,0,-13,11],"r|18|57":[548,515,11,13,0,-13,11],"r|18|58":[680,587,6,9,0,-9,6],"r|18|59":[316,554,6,11,0,-9,6],"r|18|60":[650,554,15,10,0,-10,15],"r|18|61":[722,566,15,9,0,-9,15],"r|18|62":[666,554,15,10,0,-10,15],"r|18|63":[608,515,10,13,0,-13,10],"r|18|64":[647,448,18,16,0,-13,18],"r|18|65":[1000,500,13,13,0,-13,12],"r|18|66":[349,515,12,13,0,-13,12],"r|18|67":[0,515,13,13,0,-13,13],"r|18|68":[850,500,14,13,0,-13,14],"r|18|69":[560,515,11,13,0,-13,11],"r|18|70":[619,515,10,13,0,-13,10],"r|18|71":[865,500,14,13,0,-13,14],"r|18|72":[880,500,14,13,0,-13,14],"r|18|73":[910,515,5,13,0,-13,5],"r|18|74":[215,448,6,17,-1,-13,5],"r|18|75":[14,515,13,13,0,-13,12],"r|18|76":[630,515,10,13,0,-13,10],"r|18|77":[593,500,16,13,0,-13,16],"r|18|78":[28,515,13,13,0,-13,13],"r|18|79":[895,500,14,13,0,-13,14],"r|18|80":[572,515,11,13,0,-13,11],"r|18|81":[164,483,14,15,0,-13,14],"r|18|82":[42,515,13,13,0,-13,12],"r|18|83":[584,515,11,13,0,-13,11],"r|18|84":[56,515,13,13,-1,-13,11],"r|18|85":[70,515,13,13,0,-13,13],"r|18|86":[84,515,13,13,0,-13,12],"r|18|87":[348,500,18,13,0,-13,18],"r|18|88":[362,515,12,13,0,-13,12],"r|18|89":[98,515,13,13,-1,-13,11],"r|18|90":[375,515,12,13,0,-13,12],"r|18|91":[16,483,7,16,0,-14,7],"r|18|92":[233,483,7,15,0,-13,6],"r|18|93":[24,483,7,16,0,-14,7],"r|18|94":[643,500,15,13,0,-13,15],"r|18|95":[844,646,11,4,-1,0,9],"r|18|96":[127,500,9,14,0,-14,9],"r|18|97":[903,554,11,10,0,-10,11],"r|18|98":[965,483,11,14,0,-14,11],"r|18|99":[12,566,10,10,0,-10,10],"r|18|100":[977,483,11,14,0,-14,11],"r|18|101":[915,554,11,10,0,-10,11],"r|18|102":[156,500,7,14,0,-14,6],"r|18|103":[989,483,11,14,0,-10,11],"r|18|104":[1001,483,11,14,0,-14,11],"r|18|105":[205,500,5,14,0,-14,5],"r|18|106":[769,428,6,18,-1,-14,5],"r|18|107":[1013,483,11,14,0,-14,10],"r|18|108":[211,500,5,14,0,-14,5],"r|18|109":[575,554,18,10,0,-10,18],"r|18|110":[927,554,11,10,0,-10,11],"r|18|111":[939,554,11,10,0,-10,11],"r|18|112":[0,500,11,14,0,-10,11],"r|18|113":[12,500,11,14,0,-10,11],"r|18|114":[314,566,8,10,0,-10,7],"r|18|115":[34,566,9,10,0,-10,9],"r|18|116":[769,515,7,13,0,-13,7],"r|18|117":[951,554,11,10,0,-10,11],"r|18|118":[963,554,11,10,0,-10,11],"r|18|119":[682,554,15,10,0,-10,15],"r|18|120":[975,554,11,10,0,-10,11],"r|18|121":[24,500,11,14,0,-10,11],"r|18|122":[44,566,9,10,0,-10,9],"r|18|123":[142,448,11,17,0,-14,11],"r|18|124":[776,428,6,18,0,-14,6],"r|18|125":[154,448,11,17,0,-14,11],"r|18|126":[738,566,15,9,0,-9,15],"r|18|183":[969,623,6,7,0,-7,6],"r|18|8212":[596,631,18,6,0,-6,18],"r|18|8211":[844,631,9,6,0,-6,9],"r|18|8216":[877,515,6,13,0,-13,6],"r|18|8217":[884,515,6,13,0,-13,6],"r|18|8220":[673,515,9,13,0,-13,9],"r|18|8221":[683,515,9,13,0,-13,9],"r|18|215":[809,529,15,11,0,-11,15],"r|18|176":[693,515,9,13,0,-13,9],"r|18|177":[825,529,15,11,0,-11,15],"r|18|8230":[646,652,18,2,0,-2,18],"r|18|8594":[698,554,15,10,0,-10,15],"r|18|8722":[909,606,15,7,0,-7,15],"r|22|32":[0,0,0,0,0,0,7],"r|22|33":[941,466,9,16,0,-16,9],"r|22|34":[919,466,10,16,0,-16,10],"r|22|35":[145,483,18,15,0,-15,18],"r|22|36":[50,387,14,20,0,-17,14],"r|22|37":[565,448,21,16,0,-16,21],"r|22|38":[894,448,17,16,0,-16,17],"r|22|39":[56,483,6,16,0,-16,6],"r|22|40":[174,387,9,20,0,-17,9],"r|22|41":[184,387,9,20,0,-17,9],"r|22|42":[847,466,11,16,0,-16,11],"r|22|43":[464,483,18,14,0,-14,18],"r|22|44":[348,646,7,5,0,-3,7],"r|22|45":[777,615,8,7,0,-7,8],"r|22|46":[514,652,7,3,0,-3,7],"r|22|47":[735,428,8,18,0,-16,7],"r|22|48":[540,466,14,16,0,-16,14],"r|22|49":[555,466,14,16,0,-16,14],"r|22|50":[570,466,14,16,0,-16,14],"r|22|51":[585,466,14,16,0,-16,14],"r|22|52":[600,466,14,16,0,-16,14],"r|22|53":[615,466,14,16,0,-16,14],"r|22|54":[630,466,14,16,0,-16,14],"r|22|55":[645,466,14,16,0,-16,14],"r|22|56":[660,466,14,16,0,-16,14],"r|22|57":[675,466,14,16,0,-16,14],"r|22|58":[270,554,7,11,0,-11,7],"r|22|59":[777,515,7,13,0,-11,7],"r|22|60":[367,500,18,13,0,-13,18],"r|22|61":[737,529,18,11,0,-11,18],"r|22|62":[386,500,18,13,0,-13,18],"r|22|63":[821,466,12,16,0,-16,12],"r|22|64":[639,387,22,19,0,-15,22],"r|22|65":[156,466,15,16,0,-16,15],"r|22|66":[172,466,15,16,0,-16,15],"r|22|67":[188,466,15,16,0,-16,15],"r|22|68":[912,448,17,16,0,-16,17],"r|22|69":[690,466,14,16,0,-16,14],"r|22|70":[765,466,13,16,0,-16,13],"r|22|71":[930,448,17,16,0,-16,17],"r|22|72":[948,448,17,16,0,-16,17],"r|22|73":[63,483,6,16,0,-16,6],"r|22|74":[234,387,8,20,-2,-16,6],"r|22|75":[204,466,15,16,0,-16,14],"r|22|76":[779,466,13,16,0,-16,12],"r|22|77":[587,448,19,16,0,-16,19],"r|22|78":[54,466,16,16,0,-16,16],"r|22|79":[966,448,17,16,0,-16,17],"r|22|80":[793,466,13,16,0,-16,13],"r|22|81":[851,408,17,19,0,-16,17],"r|22|82":[220,466,15,16,0,-16,15],"r|22|83":[705,466,14,16,0,-16,14],"r|22|84":[236,466,15,16,-1,-16,13],"r|22|85":[71,466,16,16,0,-16,16],"r|22|86":[252,466,15,16,0,-16,15],"r|22|87":[335,448,22,16,0,-16,22],"r|22|88":[268,466,15,16,0,-16,15],"r|22|89":[284,466,15,16,-1,-16,13],"r|22|90":[300,466,15,16,0,-16,15],"r|22|91":[194,387,9,20,0,-17,9],"r|22|92":[744,428,8,18,0,-16,7],"r|22|93":[204,387,9,20,0,-17,9],"r|22|94":[666,448,18,16,0,-16,18],"r|22|95":[971,639,13,5,-1,0,11],"r|22|96":[669,428,11,18,0,-18,11],"r|22|97":[271,529,13,12,0,-12,13],"r|22|98":[975,428,14,17,0,-17,14],"r|22|99":[369,529,12,12,0,-12,12],"r|22|100":[990,428,14,17,0,-17,14],"r|22|101":[211,529,14,12,0,-12,14],"r|22|102":[177,448,9,17,0,-17,8],"r|22|103":[1005,428,14,17,0,-12,14],"r|22|104":[0,448,14,17,0,-17,14],"r|22|105":[222,448,6,17,0,-17,6],"r|22|106":[509,362,7,22,-1,-17,6],"r|22|107":[60,448,13,17,0,-17,13],"r|22|108":[229,448,6,17,0,-17,6],"r|22|109":[0,529,21,12,0,-12,21],"r|22|110":[226,529,14,12,0,-12,14],"r|22|111":[285,529,13,12,0,-12,13],"r|22|112":[15,448,14,17,0,-12,14],"r|22|113":[30,448,14,17,0,-12,14],"r|22|114":[419,529,10,12,0,-12,9],"r|22|115":[395,529,11,12,0,-12,11],"r|22|116":[205,483,9,15,0,-15,9],"r|22|117":[241,529,14,12,0,-12,14],"r|22|118":[299,529,13,12,0,-12,13],"r|22|119":[43,529,18,12,0,-12,18],"r|22|120":[313,529,13,12,0,-12,13],"r|22|121":[74,448,13,17,0,-12,13],"r|22|122":[382,529,12,12,0,-12,12],"r|22|123":[65,387,14,20,0,-17,14],"r|22|124":[517,362,7,22,0,-17,7],"r|22|125":[80,387,14,20,0,-17,14],"r|22|126":[594,554,18,10,0,-10,18],"r|22|183":[554,587,7,9,0,-9,7],"r|22|8212":[867,606,22,7,0,-7,22],"r|22|8211":[64,615,11,7,0,-7,11],"r|22|8216":[32,483,7,16,0,-16,7],"r|22|8217":[40,483,7,16,0,-16,7],"r|22|8220":[859,466,11,16,0,-16,11],"r|22|8221":[871,466,11,16,0,-16,11],"r|22|215":[405,500,18,13,0,-13,18],"r|22|176":[883,466,11,16,0,-16,11],"r|22|177":[483,483,18,14,0,-14,18],"r|22|8230":[343,652,22,3,0,-3,22],"r|22|8594":[62,529,18,12,0,-12,18],"r|22|8722":[23,597,18,8,0,-8,18],"r|26|32":[0,0,0,0,0,0,8],"r|26|33":[504,428,10,19,0,-19,10],"r|26|34":[478,428,12,19,0,-19,12],"r|26|35":[633,428,22,18,0,-18,22],"r|26|36":[39,362,17,24,0,-20,17],"r|26|37":[467,387,25,19,0,-19,25],"r|26|38":[1003,387,20,19,0,-19,20],"r|26|39":[584,428,7,19,0,-19,7],"r|26|40":[319,362,10,23,0,-20,10],"r|26|41":[330,362,10,23,0,-20,10],"r|26|42":[408,428,13,19,0,-19,13],"r|26|43":[358,448,22,16,0,-16,22],"r|26|44":[946,631,8,6,0,-3,8],"r|26|45":[632,597,9,8,0,-8,9],"r|26|46":[471,652,8,3,0,-3,8],"r|26|47":[652,362,9,21,0,-19,9],"r|26|48":[869,408,17,19,0,-19,17],"r|26|49":[887,408,17,19,0,-19,17],"r|26|50":[905,408,17,19,0,-19,17],"r|26|51":[923,408,17,19,0,-19,17],"r|26|52":[941,408,17,19,0,-19,17],"r|26|53":[959,408,17,19,0,-19,17],"r|26|54":[977,408,17,19,0,-19,17],"r|26|55":[995,408,17,19,0,-19,17],"r|26|56":[0,428,17,19,0,-19,17],"r|26|57":[18,428,17,19,0,-19,17],"r|26|58":[703,515,9,13,0,-13,9],"r|26|59":[951,466,9,16,0,-13,9],"r|26|60":[99,483,22,15,0,-15,22],"r|26|61":[963,515,22,12,0,-12,22],"r|26|62":[122,483,22,15,0,-15,22],"r|26|63":[348,428,14,19,0,-19,14],"r|26|64":[190,362,26,23,0,-18,26],"r|26|65":[452,408,18,19,0,-19,18],"r|26|66":[471,408,18,19,0,-19,18],"r|26|67":[490,408,18,19,0,-19,18],"r|26|68":[0,408,20,19,0,-19,20],"r|26|69":[234,428,16,19,0,-19,16],"r|26|70":[268,428,15,19,0,-19,15],"r|26|71":[21,408,20,19,0,-19,20],"r|26|72":[42,408,20,19,0,-19,20],"r|26|73":[548,428,8,19,0,-19,8],"r|26|74":[138,362,10,24,-2,-19,8],"r|26|75":[509,408,18,19,0,-19,17],"r|26|76":[284,428,15,19,0,-19,14],"r|26|77":[662,387,22,19,0,-19,22],"r|26|78":[252,408,19,19,0,-19,19],"r|26|79":[63,408,20,19,0,-19,20],"r|26|80":[251,428,16,19,0,-19,16],"r|26|81":[469,362,20,22,0,-19,20],"r|26|82":[528,408,18,19,0,-19,18],"r|26|83":[36,428,17,19,0,-19,16],"r|26|84":[54,428,17,19,-1,-19,16],"r|26|85":[272,408,19,19,0,-19,19],"r|26|86":[547,408,18,19,0,-19,18],"r|26|87":[386,387,26,19,0,-19,26],"r|26|88":[566,408,18,19,0,-19,18],"r|26|89":[72,428,17,19,-1,-19,16],"r|26|90":[585,408,18,19,0,-19,18],"r|26|91":[341,362,10,23,0,-20,10],"r|26|92":[662,362,9,21,0,-19,9],"r|26|93":[352,362,10,23,0,-20,10],"r|26|94":[685,387,22,19,0,-19,22],"r|26|95":[615,631,15,6,-1,0,13],"r|26|96":[602,362,13,21,0,-21,13],"r|26|97":[614,483,16,14,0,-14,16],"r|26|98":[966,362,17,20,0,-20,16],"r|26|99":[795,483,14,14,0,-14,14],"r|26|100":[984,362,17,20,0,-20,16],"r|26|101":[631,483,16,14,0,-14,16],"r|26|102":[108,387,10,20,0,-20,9],"r|26|103":[90,428,17,19,0,-14,16],"r|26|104":[1002,362,16,20,0,-20,16],"r|26|105":[243,387,7,20,0,-20,7],"r|26|106":[991,336,8,25,-1,-20,7],"r|26|107":[34,387,15,20,0,-20,15],"r|26|108":[251,387,7,20,0,-20,7],"r|26|109":[328,483,25,14,0,-14,25],"r|26|110":[648,483,16,14,0,-14,16],"r|26|111":[665,483,16,14,0,-14,16],"r|26|112":[108,428,17,19,0,-14,16],"r|26|113":[126,428,17,19,0,-14,16],"r|26|114":[36,500,11,14,0,-14,11],"r|26|115":[810,483,14,14,0,-14,14],"r|26|116":[693,428,10,18,0,-18,10],"r|26|117":[682,483,16,14,0,-14,16],"r|26|118":[715,483,15,14,0,-14,15],"r|26|119":[402,483,21,14,0,-14,21],"r|26|120":[731,483,15,14,0,-14,15],"r|26|121":[300,428,15,19,0,-14,15],"r|26|122":[825,483,14,14,0,-14,14],"r|26|123":[57,362,17,24,0,-20,17],"r|26|124":[726,307,9,26,0,-20,9],"r|26|125":[75,362,17,24,0,-20,17],"r|26|126":[714,529,22,11,0,-11,22],"r|26|183":[217,554,8,11,0,-11,8],"r|26|8212":[983,587,26,8,0,-8,26],"r|26|8211":[157,597,13,8,0,-8,13],"r|26|8216":[557,428,8,19,0,-19,8],"r|26|8217":[566,428,8,19,0,-19,8],"r|26|8220":[422,428,13,19,0,-19,13],"r|26|8221":[436,428,13,19,0,-19,13],"r|26|215":[381,448,22,16,0,-16,22],"r|26|176":[450,428,13,19,0,-19,13],"r|26|177":[404,448,22,16,0,-16,22],"r|26|8230":[316,652,26,3,0,-3,26],"r|26|8594":[281,500,22,13,0,-13,22],"r|26|8722":[680,566,22,9,0,-9,22],"b|8|32":[0,0,0,0,0,0,3],"b|8|33":[830,639,4,6,0,-6,4],"b|8|34":[835,639,4,6,0,-6,4],"b|8|35":[133,639,7,6,0,-6,7],"b|8|36":[976,623,6,7,0,-6,6],"b|8|37":[955,631,8,6,0,-6,8],"b|8|38":[141,639,7,6,0,-6,7],"b|8|39":[911,639,2,6,0,-6,2],"b|8|40":[404,631,4,7,0,-7,4],"b|8|41":[409,631,4,7,0,-7,4],"b|8|42":[726,639,5,6,0,-6,4],"b|8|43":[356,646,7,5,0,-5,7],"b|8|44":[634,652,3,3,0,-2,3],"b|8|45":[638,652,3,3,0,-3,3],"b|8|46":[892,652,3,2,0,-2,3],"b|8|47":[519,631,3,7,0,-6,3],"b|8|48":[426,639,6,6,0,-6,6],"b|8|49":[433,639,6,6,0,-6,6],"b|8|50":[440,639,6,6,0,-6,6],"b|8|51":[447,639,6,6,0,-6,6],"b|8|52":[454,639,6,6,0,-6,6],"b|8|53":[461,639,6,6,0,-6,6],"b|8|54":[468,639,6,6,0,-6,6],"b|8|55":[475,639,6,6,0,-6,6],"b|8|56":[482,639,6,6,0,-6,6],"b|8|57":[489,639,6,6,0,-6,6],"b|8|58":[304,652,3,4,0,-4,3],"b|8|59":[777,646,3,5,0,-4,3],"b|8|60":[364,646,7,5,0,-5,7],"b|8|61":[40,652,7,4,0,-4,7],"b|8|62":[372,646,7,5,0,-5,7],"b|8|63":[732,639,5,6,0,-6,5],"b|8|64":[786,615,8,7,0,-6,8],"b|8|65":[149,639,7,6,0,-6,6],"b|8|66":[496,639,6,6,0,-6,6],"b|8|67":[503,639,6,6,0,-6,6],"b|8|68":[157,639,7,6,0,-6,7],"b|8|69":[738,639,5,6,0,-6,5],"b|8|70":[744,639,5,6,0,-6,5],"b|8|71":[165,639,7,6,0,-6,7],"b|8|72":[173,639,7,6,0,-6,7],"b|8|73":[890,639,3,6,0,-6,3],"b|8|74":[747,606,4,8,-1,-6,3],"b|8|75":[181,639,7,6,0,-6,6],"b|8|76":[750,639,5,6,0,-6,5],"b|8|77":[964,631,8,6,0,-6,8],"b|8|78":[189,639,7,6,0,-6,7],"b|8|79":[197,639,7,6,0,-6,7],"b|8|80":[510,639,6,6,0,-6,6],"b|8|81":[310,623,7,7,0,-6,7],"b|8|82":[517,639,6,6,0,-6,6],"b|8|83":[524,639,6,6,0,-6,6],"b|8|84":[531,639,6,6,0,-6,5],"b|8|85":[205,639,7,6,0,-6,6],"b|8|86":[213,639,7,6,0,-6,6],"b|8|87":[854,631,9,6,0,-6,9],"b|8|88":[221,639,7,6,0,-6,6],"b|8|89":[229,639,7,6,-1,-6,6],"b|8|90":[538,639,6,6,0,-6,6],"b|8|91":[414,631,4,7,0,-7,4],"b|8|92":[523,631,3,7,0,-6,3],"b|8|93":[419,631,4,7,0,-7,4],"b|8|94":[237,639,7,6,0,-6,7],"b|8|95":[865,652,4,2,0,0,4],"b|8|96":[840,639,4,6,0,-6,4],"b|8|97":[188,652,5,4,0,-4,5],"b|8|98":[983,623,6,7,0,-7,6],"b|8|99":[194,652,5,4,0,-4,5],"b|8|100":[990,623,6,7,0,-7,6],"b|8|101":[78,652,6,4,0,-4,5],"b|8|102":[424,631,4,7,0,-7,3],"b|8|103":[545,639,6,6,0,-4,6],"b|8|104":[997,623,6,7,0,-7,6],"b|8|105":[527,631,3,7,0,-7,3],"b|8|106":[928,587,4,9,-1,-7,3],"b|8|107":[1004,623,6,7,0,-7,5],"b|8|108":[531,631,3,7,0,-7,3],"b|8|109":[968,646,8,4,0,-4,8],"b|8|110":[85,652,6,4,0,-4,6],"b|8|111":[92,652,6,4,0,-4,6],"b|8|112":[552,639,6,6,0,-4,6],"b|8|113":[559,639,6,6,0,-4,6],"b|8|114":[272,652,4,4,0,-4,4],"b|8|115":[200,652,5,4,0,-4,5],"b|8|116":[845,639,4,6,0,-6,4],"b|8|117":[99,652,6,4,0,-4,6],"b|8|118":[106,652,6,4,0,-4,5],"b|8|119":[977,646,8,4,0,-4,7],"b|8|120":[113,652,6,4,0,-4,5],"b|8|121":[566,639,6,6,0,-4,5],"b|8|122":[206,652,5,4,0,-4,5],"b|8|123":[1011,623,6,7,0,-7,6],"b|8|124":[843,606,3,8,0,-6,3],"b|8|125":[1018,623,6,7,0,-7,6],"b|8|126":[48,652,7,4,0,-4,7],"b|8|183":[308,652,3,4,0,-4,3],"b|8|8212":[480,652,8,3,0,-3,8],"b|8|8211":[607,652,4,3,0,-3,4],"b|8|8216":[894,639,3,6,0,-6,3],"b|8|8217":[898,639,3,6,0,-6,3],"b|8|8220":[756,639,5,6,0,-6,5],"b|8|8221":[762,639,5,6,0,-6,5],"b|8|215":[380,646,7,5,0,-5,7],"b|8|176":[850,639,4,6,0,-6,4],"b|8|177":[388,646,7,5,0,-5,7],"b|8|8230":[777,652,8,2,0,-2,8],"b|8|8594":[56,652,7,4,0,-4,7],"b|8|8722":[522,652,7,3,0,-3,7],"b|9|32":[0,0,0,0,0,0,3],"b|9|33":[429,631,4,7,0,-7,4],"b|9|34":[293,631,5,7,0,-7,5],"b|9|35":[795,615,8,7,0,-7,8],"b|9|36":[562,606,6,8,0,-7,6],"b|9|37":[360,615,9,7,0,-7,9],"b|9|38":[804,615,8,7,0,-7,8],"b|9|39":[535,631,3,7,0,-7,3],"b|9|40":[752,606,4,8,0,-8,4],"b|9|41":[757,606,4,8,0,-8,4],"b|9|42":[299,631,5,7,0,-7,5],"b|9|43":[227,646,8,5,0,-5,8],"b|9|44":[642,652,3,3,0,-2,3],"b|9|45":[612,652,4,3,0,-3,4],"b|9|46":[896,652,3,2,0,-2,3],"b|9|47":[434,631,4,7,0,-7,3],"b|9|48":[0,631,6,7,0,-7,6],"b|9|49":[7,631,6,7,0,-7,6],"b|9|50":[14,631,6,7,0,-7,6],"b|9|51":[21,631,6,7,0,-7,6],"b|9|52":[28,631,6,7,0,-7,6],"b|9|53":[35,631,6,7,0,-7,6],"b|9|54":[42,631,6,7,0,-7,6],"b|9|55":[49,631,6,7,0,-7,6],"b|9|56":[56,631,6,7,0,-7,6],"b|9|57":[63,631,6,7,0,-7,6],"b|9|58":[746,646,4,5,0,-5,4],"b|9|59":[855,639,4,6,0,-5,4],"b|9|60":[236,646,8,5,0,-5,8],"b|9|61":[986,646,8,4,0,-4,8],"b|9|62":[245,646,8,5,0,-5,8],"b|9|63":[305,631,5,7,0,-7,5],"b|9|64":[642,597,9,8,0,-7,9],"b|9|65":[318,623,7,7,0,-7,7],"b|9|66":[326,623,7,7,0,-7,7],"b|9|67":[334,623,7,7,0,-7,7],"b|9|68":[342,623,7,7,0,-7,7],"b|9|69":[70,631,6,7,0,-7,6],"b|9|70":[77,631,6,7,0,-7,6],"b|9|71":[350,623,7,7,0,-7,7],"b|9|72":[813,615,8,7,0,-7,8],"b|9|73":[539,631,3,7,0,-7,3],"b|9|74":[933,587,4,9,-1,-7,3],"b|9|75":[822,615,8,7,0,-7,7],"b|9|76":[84,631,6,7,0,-7,6],"b|9|77":[370,615,9,7,0,-7,9],"b|9|78":[831,615,8,7,0,-7,8],"b|9|79":[840,615,8,7,0,-7,8],"b|9|80":[358,623,7,7,0,-7,7],"b|9|81":[994,597,8,8,0,-7,8],"b|9|82":[366,623,7,7,0,-7,7],"b|9|83":[91,631,6,7,0,-7,6],"b|9|84":[374,623,7,7,0,-7,6],"b|9|85":[382,623,7,7,0,-7,7],"b|9|86":[390,623,7,7,0,-7,7],"b|9|87":[212,615,10,7,0,-7,10],"b|9|88":[398,623,7,7,0,-7,7],"b|9|89":[849,615,8,7,-1,-7,7],"b|9|90":[406,623,7,7,0,-7,7],"b|9|91":[762,606,4,8,0,-8,4],"b|9|92":[439,631,4,7,0,-7,3],"b|9|93":[767,606,4,8,0,-8,4],"b|9|94":[858,615,8,7,0,-7,8],"b|9|95":[821,652,5,2,0,0,4],"b|9|96":[311,631,5,7,0,-7,4],"b|9|97":[565,646,6,5,0,-5,6],"b|9|98":[340,606,7,8,0,-8,6],"b|9|99":[684,646,5,5,0,-5,5],"b|9|100":[569,606,6,8,0,-8,6],"b|9|101":[572,646,6,5,0,-5,6],"b|9|102":[772,606,4,8,0,-8,4],"b|9|103":[98,631,6,7,0,-5,6],"b|9|104":[576,606,6,8,0,-8,6],"b|9|105":[847,606,3,8,0,-8,3],"b|9|106":[588,566,4,10,-1,-8,3],"b|9|107":[348,606,7,8,0,-8,6],"b|9|108":[851,606,3,8,0,-8,3],"b|9|109":[97,646,9,5,0,-5,9],"b|9|110":[579,646,6,5,0,-5,6],"b|9|111":[586,646,6,5,0,-5,6],"b|9|112":[414,623,7,7,0,-5,6],"b|9|113":[105,631,6,7,0,-5,6],"b|9|114":[690,646,5,5,0,-5,4],"b|9|115":[696,646,5,5,0,-5,5],"b|9|116":[768,639,5,6,0,-6,4],"b|9|117":[593,646,6,5,0,-5,6],"b|9|118":[600,646,6,5,0,-5,6],"b|9|119":[254,646,8,5,0,-5,8],"b|9|120":[607,646,6,5,0,-5,6],"b|9|121":[112,631,6,7,0,-5,6],"b|9|122":[702,646,5,5,0,-5,5],"b|9|123":[583,606,6,8,0,-8,6],"b|9|124":[979,587,3,9,0,-7,3],"b|9|125":[590,606,6,8,0,-8,6],"b|9|126":[263,646,8,5,0,-5,8],"b|9|183":[312,652,3,4,0,-4,3],"b|9|8212":[434,652,9,3,0,-3,9],"b|9|8211":[586,652,5,3,0,-3,4],"b|9|8216":[543,631,3,7,0,-7,3],"b|9|8217":[547,631,3,7,0,-7,3],"b|9|8220":[119,631,6,7,0,-7,6],"b|9|8221":[126,631,6,7,0,-7,6],"b|9|215":[272,646,8,5,0,-5,8],"b|9|176":[317,631,5,7,0,-7,4],"b|9|177":[973,631,8,6,0,-6,8],"b|9|8230":[758,652,9,2,0,-2,9],"b|9|8594":[281,646,8,5,0,-5,8],"b|9|8722":[489,652,8,3,0,-3,8],"b|10|32":[0,0,0,0,0,0,3],"b|10|33":[323,631,5,7,0,-7,5],"b|10|34":[329,631,5,7,0,-7,5],"b|10|35":[867,615,8,7,0,-7,8],"b|10|36":[356,606,7,8,0,-7,7],"b|10|37":[223,615,10,7,0,-7,10],"b|10|38":[380,615,9,7,0,-7,9],"b|10|39":[551,631,3,7,0,-7,3],"b|10|40":[752,587,5,9,0,-8,5],"b|10|41":[758,587,5,9,0,-8,5],"b|10|42":[133,631,6,7,0,-7,5],"b|10|43":[876,615,8,7,0,-7,8],"b|10|44":[617,652,4,3,0,-2,4],"b|10|45":[277,652,4,4,0,-4,4],"b|10|46":[870,652,4,2,0,-2,4],"b|10|47":[777,606,4,8,0,-7,4],"b|10|48":[422,623,7,7,0,-7,7],"b|10|49":[430,623,7,7,0,-7,7],"b|10|50":[438,623,7,7,0,-7,7],"b|10|51":[446,623,7,7,0,-7,7],"b|10|52":[454,623,7,7,0,-7,7],"b|10|53":[462,623,7,7,0,-7,7],"b|10|54":[470,623,7,7,0,-7,7],"b|10|55":[478,623,7,7,0,-7,7],"b|10|56":[486,623,7,7,0,-7,7],"b|10|57":[494,623,7,7,0,-7,7],"b|10|58":[751,646,4,5,0,-5,4],"b|10|59":[860,639,4,6,0,-5,4],"b|10|60":[982,631,8,6,0,-6,8],"b|10|61":[290,646,8,5,0,-5,8],"b|10|62":[991,631,8,6,0,-6,8],"b|10|63":[140,631,6,7,0,-7,6],"b|10|64":[278,577,10,9,0,-7,10],"b|10|65":[885,615,8,7,0,-7,8],"b|10|66":[894,615,8,7,0,-7,8],"b|10|67":[502,623,7,7,0,-7,7],"b|10|68":[903,615,8,7,0,-7,8],"b|10|69":[510,623,7,7,0,-7,7],"b|10|70":[518,623,7,7,0,-7,7],"b|10|71":[912,615,8,7,0,-7,8],"b|10|72":[921,615,8,7,0,-7,8],"b|10|73":[444,631,4,7,0,-7,4],"b|10|74":[764,587,5,9,-1,-7,4],"b|10|75":[390,615,9,7,0,-7,8],"b|10|76":[526,623,7,7,0,-7,6],"b|10|77":[234,615,10,7,0,-7,10],"b|10|78":[930,615,8,7,0,-7,8],"b|10|79":[400,615,9,7,0,-7,8],"b|10|80":[534,623,7,7,0,-7,7],"b|10|81":[652,597,9,8,0,-7,8],"b|10|82":[939,615,8,7,0,-7,8],"b|10|83":[542,623,7,7,0,-7,7],"b|10|84":[550,623,7,7,0,-7,7],"b|10|85":[948,615,8,7,0,-7,8],"b|10|86":[957,615,8,7,0,-7,8],"b|10|87":[76,615,11,7,0,-7,11],"b|10|88":[966,615,8,7,0,-7,8],"b|10|89":[410,615,9,7,-1,-7,7],"b|10|90":[558,623,7,7,0,-7,7],"b|10|91":[770,587,5,9,0,-8,5],"b|10|92":[782,606,4,8,0,-7,4],"b|10|93":[776,587,5,9,0,-8,5],"b|10|94":[975,615,8,7,0,-7,8],"b|10|95":[827,652,5,2,0,0,5],"b|10|96":[663,606,5,8,0,-8,5],"b|10|97":[396,646,7,5,0,-5,7],"b|10|98":[364,606,7,8,0,-8,7],"b|10|99":[614,646,6,5,0,-5,6],"b|10|100":[372,606,7,8,0,-8,7],"b|10|101":[404,646,7,5,0,-5,7],"b|10|102":[669,606,5,8,0,-8,4],"b|10|103":[566,623,7,7,0,-5,7],"b|10|104":[380,606,7,8,0,-8,7],"b|10|105":[855,606,3,8,0,-8,3],"b|10|106":[593,566,4,10,-1,-8,3],"b|10|107":[388,606,7,8,0,-8,7],"b|10|108":[859,606,3,8,0,-8,3],"b|10|109":[34,646,10,5,0,-5,10],"b|10|110":[412,646,7,5,0,-5,7],"b|10|111":[420,646,7,5,0,-5,7],"b|10|112":[574,623,7,7,0,-5,7],"b|10|113":[582,623,7,7,0,-5,7],"b|10|114":[708,646,5,5,0,-5,5],"b|10|115":[621,646,6,5,0,-5,6],"b|10|116":[335,631,5,7,0,-7,5],"b|10|117":[428,646,7,5,0,-5,7],"b|10|118":[436,646,7,5,0,-5,7],"b|10|119":[107,646,9,5,0,-5,9],"b|10|120":[444,646,7,5,0,-5,6],"b|10|121":[590,623,7,7,0,-5,7],"b|10|122":[628,646,6,5,0,-5,6],"b|10|123":[562,587,7,9,0,-8,7],"b|10|124":[598,566,4,10,0,-8,4],"b|10|125":[570,587,7,9,0,-8,7],"b|10|126":[299,646,8,5,0,-5,8],"b|10|183":[282,652,4,4,0,-4,4],"b|10|8212":[879,646,10,4,0,-4,10],"b|10|8211":[212,652,5,4,0,-4,5],"b|10|8216":[449,631,4,7,0,-7,4],"b|10|8217":[454,631,4,7,0,-7,4],"b|10|8220":[598,623,7,7,0,-7,7],"b|10|8221":[606,623,7,7,0,-7,7],"b|10|215":[1000,631,8,6,0,-6,8],"b|10|176":[341,631,5,7,0,-7,5],"b|10|177":[984,615,8,7,0,-7,8],"b|10|8230":[747,652,10,2,0,-2,10],"b|10|8594":[1009,631,8,6,0,-6,8],"b|10|8722":[995,646,8,4,0,-4,8],"b|11|32":[0,0,0,0,0,0,4],"b|11|33":[675,606,5,8,0,-8,5],"b|11|34":[597,606,6,8,0,-8,6],"b|11|35":[662,597,9,8,0,-8,9],"b|11|36":[323,566,8,10,0,-8,8],"b|11|37":[271,597,11,8,0,-8,11],"b|11|38":[435,597,10,8,0,-8,10],"b|11|39":[863,606,3,8,0,-8,3],"b|11|40":[506,566,5,10,0,-9,5],"b|11|41":[512,566,5,10,0,-9,5],"b|11|42":[604,606,6,8,0,-8,6],"b|11|43":[420,615,9,7,0,-7,9],"b|11|44":[287,652,4,4,0,-2,4],"b|11|45":[218,652,5,4,0,-4,5],"b|11|46":[875,652,4,2,0,-2,4],"b|11|47":[782,587,5,9,0,-8,4],"b|11|48":[1003,597,8,8,0,-8,8],"b|11|49":[1012,597,8,8,0,-8,8],"b|11|50":[0,606,8,8,0,-8,8],"b|11|51":[9,606,8,8,0,-8,8],"b|11|52":[18,606,8,8,0,-8,8],"b|11|53":[27,606,8,8,0,-8,8],"b|11|54":[36,606,8,8,0,-8,8],"b|11|55":[45,606,8,8,0,-8,8],"b|11|56":[54,606,8,8,0,-8,8],"b|11|57":[63,606,8,8,0,-8,8],"b|11|58":[865,639,4,6,0,-6,4],"b|11|59":[787,606,4,8,0,-6,4],"b|11|60":[430,615,9,7,0,-7,9],"b|11|61":[117,646,9,5,0,-5,9],"b|11|62":[440,615,9,7,0,-7,9],"b|11|63":[611,606,6,8,0,-8,6],"b|11|64":[987,554,11,10,0,-8,11],"b|11|65":[672,597,9,8,0,-8,9],"b|11|66":[72,606,8,8,0,-8,8],"b|11|67":[81,606,8,8,0,-8,8],"b|11|68":[682,597,9,8,0,-8,9],"b|11|69":[90,606,8,8,0,-8,8],"b|11|70":[99,606,8,8,0,-8,8],"b|11|71":[692,597,9,8,0,-8,9],"b|11|72":[702,597,9,8,0,-8,9],"b|11|73":[792,606,4,8,0,-8,4],"b|11|74":[518,566,5,10,-1,-8,4],"b|11|75":[712,597,9,8,0,-8,9],"b|11|76":[396,606,7,8,0,-8,7],"b|11|77":[283,597,11,8,0,-8,11],"b|11|78":[722,597,9,8,0,-8,9],"b|11|79":[732,597,9,8,0,-8,9],"b|11|80":[108,606,8,8,0,-8,8],"b|11|81":[54,566,9,10,0,-8,9],"b|11|82":[742,597,9,8,0,-8,8],"b|11|83":[117,606,8,8,0,-8,8],"b|11|84":[126,606,8,8,0,-8,8],"b|11|85":[752,597,9,8,0,-8,9],"b|11|86":[762,597,9,8,0,-8,9],"b|11|87":[198,597,12,8,0,-8,12],"b|11|88":[772,597,9,8,0,-8,8],"b|11|89":[446,597,10,8,-1,-8,8],"b|11|90":[135,606,8,8,0,-8,8],"b|11|91":[524,566,5,10,0,-9,5],"b|11|92":[788,587,5,9,0,-8,4],"b|11|93":[530,566,5,10,0,-9,5],"b|11|94":[782,597,9,8,0,-8,9],"b|11|95":[553,652,6,3,0,0,6],"b|11|96":[687,587,6,9,0,-9,6],"b|11|97":[245,639,7,6,0,-6,7],"b|11|98":[261,587,8,9,0,-9,8],"b|11|99":[253,639,7,6,0,-6,7],"b|11|100":[270,587,8,9,0,-9,8],"b|11|101":[261,639,7,6,0,-6,7],"b|11|102":[794,587,5,9,0,-9,5],"b|11|103":[144,606,8,8,0,-6,8],"b|11|104":[279,587,8,9,0,-9,8],"b|11|105":[938,587,4,9,0,-9,4],"b|11|106":[404,554,5,11,-1,-9,4],"b|11|107":[288,587,8,9,0,-9,7],"b|11|108":[943,587,4,9,0,-9,4],"b|11|109":[725,631,11,6,0,-6,11],"b|11|110":[0,639,8,6,0,-6,8],"b|11|111":[9,639,8,6,0,-6,8],"b|11|112":[153,606,8,8,0,-6,8],"b|11|113":[162,606,8,8,0,-6,8],"b|11|114":[573,639,6,6,0,-6,5],"b|11|115":[269,639,7,6,0,-6,7],"b|11|116":[681,606,5,8,0,-8,5],"b|11|117":[18,639,8,6,0,-6,8],"b|11|118":[27,639,8,6,0,-6,7],"b|11|119":[771,631,10,6,0,-6,10],"b|11|120":[277,639,7,6,0,-6,7],"b|11|121":[404,606,7,8,0,-6,7],"b|11|122":[580,639,6,6,0,-6,6],"b|11|123":[332,566,8,10,0,-9,8],"b|11|124":[500,554,4,11,0,-8,4],"b|11|125":[341,566,8,10,0,-9,8],"b|11|126":[127,646,9,5,0,-5,9],"b|11|183":[756,646,4,5,0,-5,4],"b|11|8212":[856,646,11,4,0,-4,11],"b|11|8211":[120,652,6,4,0,-4,6],"b|11|8216":[797,606,4,8,0,-8,4],"b|11|8217":[802,606,4,8,0,-8,4],"b|11|8220":[412,606,7,8,0,-8,7],"b|11|8221":[420,606,7,8,0,-8,7],"b|11|215":[450,615,9,7,0,-7,9],"b|11|176":[618,606,6,8,0,-8,6],"b|11|177":[460,615,9,7,0,-7,9],"b|11|8230":[735,652,11,2,0,-2,11],"b|11|8594":[864,631,9,6,0,-6,9],"b|11|8722":[921,646,9,4,0,-4,9],"b|12|32":[0,0,0,0,0,0,4],"b|12|33":[800,587,5,9,0,-9,5],"b|12|34":[694,587,6,9,0,-9,6],"b|12|35":[289,577,10,9,0,-9,10],"b|12|36":[226,554,8,11,0,-9,8],"b|12|37":[979,566,12,9,0,-9,12],"b|12|38":[300,577,10,9,0,-9,10],"b|12|39":[948,587,4,9,0,-9,4],"b|12|40":[410,554,5,11,0,-10,5],"b|12|41":[416,554,5,11,0,-10,5],"b|12|42":[578,587,7,9,0,-9,6],"b|12|43":[245,615,10,7,0,-7,10],"b|12|44":[224,652,5,4,0,-2,5],"b|12|45":[230,652,5,4,0,-4,5],"b|12|46":[833,652,5,2,0,-2,5],"b|12|47":[536,566,5,10,0,-9,4],"b|12|48":[297,587,8,9,0,-9,8],"b|12|49":[306,587,8,9,0,-9,8],"b|12|50":[315,587,8,9,0,-9,8],"b|12|51":[324,587,8,9,0,-9,8],"b|12|52":[333,587,8,9,0,-9,8],"b|12|53":[342,587,8,9,0,-9,8],"b|12|54":[351,587,8,9,0,-9,8],"b|12|55":[360,587,8,9,0,-9,8],"b|12|56":[369,587,8,9,0,-9,8],"b|12|57":[378,587,8,9,0,-9,8],"b|12|58":[347,631,5,7,0,-7,5],"b|12|59":[806,587,5,9,0,-7,5],"b|12|60":[256,615,10,7,0,-7,10],"b|12|61":[45,646,10,5,0,-5,10],"b|12|62":[267,615,10,7,0,-7,10],"b|12|63":[586,587,7,9,0,-9,7],"b|12|64":[191,542,12,11,0,-9,12],"b|12|65":[311,577,10,9,0,-9,9],"b|12|66":[761,577,9,9,0,-9,9],"b|12|67":[771,577,9,9,0,-9,9],"b|12|68":[322,577,10,9,0,-9,10],"b|12|69":[387,587,8,9,0,-9,8],"b|12|70":[396,587,8,9,0,-9,8],"b|12|71":[333,577,10,9,0,-9,10],"b|12|72":[344,577,10,9,0,-9,10],"b|12|73":[953,587,4,9,0,-9,4],"b|12|74":[422,554,5,11,-1,-9,4],"b|12|75":[355,577,10,9,0,-9,9],"b|12|76":[405,587,8,9,0,-9,8],"b|12|77":[992,566,12,9,0,-9,12],"b|12|78":[366,577,10,9,0,-9,10],"b|12|79":[377,577,10,9,0,-9,10],"b|12|80":[781,577,9,9,0,-9,9],"b|12|81":[812,542,10,11,0,-9,10],"b|12|82":[791,577,9,9,0,-9,9],"b|12|83":[801,577,9,9,0,-9,9],"b|12|84":[811,577,9,9,0,-9,8],"b|12|85":[388,577,10,9,0,-9,10],"b|12|86":[399,577,10,9,0,-9,9],"b|12|87":[855,566,13,9,0,-9,13],"b|12|88":[410,577,10,9,0,-9,9],"b|12|89":[421,577,10,9,-1,-9,9],"b|12|90":[821,577,9,9,0,-9,9],"b|12|91":[428,554,5,11,0,-10,5],"b|12|92":[542,566,5,10,0,-9,4],"b|12|93":[434,554,5,11,0,-10,5],"b|12|94":[432,577,10,9,0,-9,10],"b|12|95":[560,652,6,3,0,0,6],"b|12|96":[454,566,6,10,0,-10,6],"b|12|97":[993,615,8,7,0,-7,8],"b|12|98":[64,566,9,10,0,-10,9],"b|12|99":[614,623,7,7,0,-7,7],"b|12|100":[74,566,9,10,0,-10,9],"b|12|101":[1002,615,8,7,0,-7,8],"b|12|102":[461,566,6,10,0,-10,5],"b|12|103":[84,566,9,10,0,-7,9],"b|12|104":[94,566,9,10,0,-10,9],"b|12|105":[603,566,4,10,0,-10,4],"b|12|106":[916,515,5,13,-1,-10,4],"b|12|107":[104,566,9,10,0,-10,8],"b|12|108":[608,566,4,10,0,-10,4],"b|12|109":[998,606,13,7,0,-7,12],"b|12|110":[470,615,9,7,0,-7,9],"b|12|111":[1011,615,8,7,0,-7,8],"b|12|112":[114,566,9,10,0,-7,9],"b|12|113":[124,566,9,10,0,-7,9],"b|12|114":[147,631,6,7,0,-7,6],"b|12|115":[622,623,7,7,0,-7,7],"b|12|116":[625,606,6,8,0,-8,6],"b|12|117":[480,615,9,7,0,-7,9],"b|12|118":[0,623,8,7,0,-7,8],"b|12|119":[88,615,11,7,0,-7,11],"b|12|120":[9,623,8,7,0,-7,8],"b|12|121":[350,566,8,10,0,-7,8],"b|12|122":[630,623,7,7,0,-7,7],"b|12|123":[60,554,9,11,0,-10,9],"b|12|124":[599,529,4,12,0,-9,4],"b|12|125":[70,554,9,11,0,-10,9],"b|12|126":[782,631,10,6,0,-6,10],"b|12|183":[714,646,5,5,0,-5,5],"b|12|8212":[831,646,12,4,0,-4,12],"b|12|8211":[127,652,6,4,0,-4,6],"b|12|8216":[812,587,5,9,0,-9,5],"b|12|8217":[818,587,5,9,0,-9,5],"b|12|8220":[414,587,8,9,0,-9,8],"b|12|8221":[423,587,8,9,0,-9,8],"b|12|215":[278,615,10,7,0,-7,10],"b|12|176":[701,587,6,9,0,-9,6],"b|12|177":[289,615,10,7,0,-7,10],"b|12|8230":[722,652,12,2,0,-2,12],"b|12|8594":[793,631,10,6,0,-6,10],"b|12|8722":[890,646,10,4,0,-4,10],"b|13|32":[0,0,0,0,0,0,5],"b|13|33":[708,587,6,9,0,-9,6],"b|13|34":[594,587,7,9,0,-9,7],"b|13|35":[36,577,11,9,0,-9,11],"b|13|36":[80,554,9,11,0,-9,9],"b|13|37":[869,566,13,9,0,-9,13],"b|13|38":[48,577,11,9,0,-9,11],"b|13|39":[958,587,4,9,0,-9,4],"b|13|40":[510,529,6,12,0,-10,6],"b|13|41":[517,529,6,12,0,-10,6],"b|13|42":[602,587,7,9,0,-9,7],"b|13|43":[295,597,11,8,0,-8,11],"b|13|44":[236,652,5,4,0,-2,5],"b|13|45":[720,646,5,5,0,-5,5],"b|13|46":[839,652,5,2,0,-2,5],"b|13|47":[440,554,5,11,0,-9,5],"b|13|48":[831,577,9,9,0,-9,9],"b|13|49":[841,577,9,9,0,-9,9],"b|13|50":[851,577,9,9,0,-9,9],"b|13|51":[861,577,9,9,0,-9,9],"b|13|52":[871,577,9,9,0,-9,9],"b|13|53":[881,577,9,9,0,-9,9],"b|13|54":[891,577,9,9,0,-9,9],"b|13|55":[901,577,9,9,0,-9,9],"b|13|56":[911,577,9,9,0,-9,9],"b|13|57":[921,577,9,9,0,-9,9],"b|13|58":[353,631,5,7,0,-7,5],"b|13|59":[824,587,5,9,0,-7,5],"b|13|60":[307,597,11,8,0,-8,11],"b|13|61":[100,615,11,7,0,-7,11],"b|13|62":[319,597,11,8,0,-8,11],"b|13|63":[432,587,8,9,0,-9,8],"b|13|64":[1008,529,13,11,0,-9,13],"b|13|65":[443,577,10,9,0,-9,10],"b|13|66":[454,577,10,9,0,-9,10],"b|13|67":[465,577,10,9,0,-9,10],"b|13|68":[60,577,11,9,0,-9,11],"b|13|69":[931,577,9,9,0,-9,9],"b|13|70":[941,577,9,9,0,-9,9],"b|13|71":[72,577,11,9,0,-9,11],"b|13|72":[84,577,11,9,0,-9,11],"b|13|73":[830,587,5,9,0,-9,5],"b|13|74":[524,529,6,12,-1,-9,5],"b|13|75":[96,577,11,9,0,-9,10],"b|13|76":[441,587,8,9,0,-9,8],"b|13|77":[883,566,13,9,0,-9,13],"b|13|78":[108,577,11,9,0,-9,11],"b|13|79":[120,577,11,9,0,-9,11],"b|13|80":[476,577,10,9,0,-9,10],"b|13|81":[391,542,11,11,0,-9,11],"b|13|82":[487,577,10,9,0,-9,10],"b|13|83":[951,577,9,9,0,-9,9],"b|13|84":[961,577,9,9,0,-9,9],"b|13|85":[132,577,11,9,0,-9,11],"b|13|86":[498,577,10,9,0,-9,10],"b|13|87":[770,566,14,9,0,-9,14],"b|13|88":[509,577,10,9,0,-9,10],"b|13|89":[144,577,11,9,-1,-9,9],"b|13|90":[971,577,9,9,0,-9,9],"b|13|91":[531,529,6,12,0,-10,6],"b|13|92":[446,554,5,11,0,-9,5],"b|13|93":[538,529,6,12,0,-10,6],"b|13|94":[156,577,11,9,0,-9,11],"b|13|95":[530,652,7,3,0,0,6],"b|13|96":[416,566,7,10,0,-10,6],"b|13|97":[490,615,9,7,0,-7,9],"b|13|98":[134,566,9,10,0,-10,9],"b|13|99":[18,623,8,7,0,-7,8],"b|13|100":[144,566,9,10,0,-10,9],"b|13|101":[500,615,9,7,0,-7,9],"b|13|102":[468,566,6,10,0,-10,6],"b|13|103":[154,566,9,10,0,-7,9],"b|13|104":[164,566,9,10,0,-10,9],"b|13|105":[613,566,4,10,0,-10,4],"b|13|106":[922,515,5,13,-1,-10,4],"b|13|107":[174,566,9,10,0,-10,9],"b|13|108":[618,566,4,10,0,-10,4],"b|13|109":[941,606,14,7,0,-7,14],"b|13|110":[510,615,9,7,0,-7,9],"b|13|111":[520,615,9,7,0,-7,9],"b|13|112":[184,566,9,10,0,-7,9],"b|13|113":[194,566,9,10,0,-7,9],"b|13|114":[638,623,7,7,0,-7,6],"b|13|115":[27,623,8,7,0,-7,8],"b|13|116":[715,587,6,9,0,-9,6],"b|13|117":[530,615,9,7,0,-7,9],"b|13|118":[540,615,9,7,0,-7,8],"b|13|119":[27,615,12,7,0,-7,12],"b|13|120":[550,615,9,7,0,-7,8],"b|13|121":[204,566,9,10,0,-7,8],"b|13|122":[36,623,8,7,0,-7,8],"b|13|123":[430,529,9,12,0,-10,9],"b|13|124":[928,515,5,13,0,-10,5],"b|13|125":[440,529,9,12,0,-10,9],"b|13|126":[737,631,11,6,0,-6,11],"b|13|183":[774,639,5,6,0,-6,5],"b|13|8212":[985,639,13,5,0,-5,13],"b|13|8211":[452,646,7,5,0,-5,6],"b|13|8216":[836,587,5,9,0,-9,5],"b|13|8217":[842,587,5,9,0,-9,5],"b|13|8220":[981,577,9,9,0,-9,9],"b|13|8221":[991,577,9,9,0,-9,9],"b|13|215":[331,597,11,8,0,-8,11],"b|13|176":[424,566,7,10,0,-10,6],"b|13|177":[343,597,11,8,0,-8,11],"b|13|8230":[695,652,13,2,0,-2,13],"b|13|8594":[112,615,11,7,0,-7,11],"b|13|8722":[1011,639,11,5,0,-5,11],"b|15|32":[0,0,0,0,0,0,5],"b|15|33":[278,554,7,11,0,-11,7],"b|15|34":[235,554,8,11,0,-11,8],"b|15|35":[0,542,13,11,0,-11,13],"b|15|36":[105,500,10,14,0,-12,10],"b|15|37":[841,529,15,11,0,-11,15],"b|15|38":[14,542,13,11,0,-11,13],"b|15|39":[452,554,5,11,0,-11,5],"b|15|40":[785,515,7,13,0,-11,7],"b|15|41":[793,515,7,13,0,-11,7],"b|15|42":[244,554,8,11,0,-11,8],"b|15|43":[744,554,13,10,0,-10,13],"b|15|44":[635,646,6,5,0,-3,6],"b|15|45":[587,639,6,6,0,-6,6],"b|15|46":[567,652,6,3,0,-3,6],"b|15|47":[545,529,6,12,0,-11,5],"b|15|48":[823,542,10,11,0,-11,10],"b|15|49":[834,542,10,11,0,-11,10],"b|15|50":[845,542,10,11,0,-11,10],"b|15|51":[856,542,10,11,0,-11,10],"b|15|52":[867,542,10,11,0,-11,10],"b|15|53":[878,542,10,11,0,-11,10],"b|15|54":[889,542,10,11,0,-11,10],"b|15|55":[900,542,10,11,0,-11,10],"b|15|56":[911,542,10,11,0,-11,10],"b|15|57":[922,542,10,11,0,-11,10],"b|15|58":[632,606,6,8,0,-8,6],"b|15|59":[475,566,6,10,0,-8,6],"b|15|60":[897,566,13,9,0,-9,13],"b|15|61":[171,597,13,8,0,-8,13],"b|15|62":[911,566,13,9,0,-9,13],"b|15|63":[90,554,9,11,0,-11,9],"b|15|64":[659,500,15,13,0,-11,15],"b|15|65":[204,542,12,11,0,-11,12],"b|15|66":[403,542,11,11,0,-11,11],"b|15|67":[415,542,11,11,0,-11,11],"b|15|68":[217,542,12,11,0,-11,12],"b|15|69":[933,542,10,11,0,-11,10],"b|15|70":[944,542,10,11,0,-11,10],"b|15|71":[230,542,12,11,0,-11,12],"b|15|72":[28,542,13,11,0,-11,13],"b|15|73":[323,554,6,11,0,-11,6],"b|15|74":[164,500,7,14,-1,-11,6],"b|15|75":[42,542,13,11,0,-11,12],"b|15|76":[955,542,10,11,0,-11,10],"b|15|77":[857,529,15,11,0,-11,15],"b|15|78":[56,542,13,11,0,-11,13],"b|15|79":[70,542,13,11,0,-11,13],"b|15|80":[427,542,11,11,0,-11,11],"b|15|81":[112,515,13,13,0,-11,13],"b|15|82":[243,542,12,11,0,-11,12],"b|15|83":[439,542,11,11,0,-11,11],"b|15|84":[451,542,11,11,0,-11,10],"b|15|85":[256,542,12,11,0,-11,12],"b|15|86":[269,542,12,11,0,-11,12],"b|15|87":[775,529,17,11,0,-11,17],"b|15|88":[282,542,12,11,0,-11,12],"b|15|89":[84,542,13,11,-1,-11,11],"b|15|90":[463,542,11,11,0,-11,11],"b|15|91":[801,515,7,13,0,-11,7],"b|15|92":[552,529,6,12,0,-11,5],"b|15|93":[809,515,7,13,0,-11,7],"b|15|94":[98,542,13,11,0,-11,13],"b|15|95":[1004,646,8,4,0,0,8],"b|15|96":[487,529,8,12,0,-12,8],"b|15|97":[457,597,10,8,0,-8,10],"b|15|98":[475,542,11,11,0,-11,11],"b|15|99":[792,597,9,8,0,-8,9],"b|15|100":[487,542,11,11,0,-11,11],"b|15|101":[468,597,10,8,0,-8,10],"b|15|102":[286,554,7,11,0,-11,7],"b|15|103":[499,542,11,11,0,-8,11],"b|15|104":[511,542,11,11,0,-11,11],"b|15|105":[458,554,5,11,0,-11,5],"b|15|106":[172,500,6,14,-1,-11,5],"b|15|107":[523,542,11,11,0,-11,10],"b|15|108":[464,554,5,11,0,-11,5],"b|15|109":[79,597,16,8,0,-8,16],"b|15|110":[355,597,11,8,0,-8,11],"b|15|111":[479,597,10,8,0,-8,10],"b|15|112":[535,542,11,11,0,-8,11],"b|15|113":[547,542,11,11,0,-8,11],"b|15|114":[171,606,8,8,0,-8,7],"b|15|115":[802,597,9,8,0,-8,9],"b|15|116":[294,554,7,11,0,-11,7],"b|15|117":[367,597,11,8,0,-8,11],"b|15|118":[490,597,10,8,0,-8,10],"b|15|119":[128,597,14,8,0,-8,14],"b|15|120":[501,597,10,8,0,-8,10],"b|15|121":[966,542,10,11,0,-8,10],"b|15|122":[812,597,9,8,0,-8,9],"b|15|123":[48,500,11,14,0,-11,11],"b|15|124":[263,483,5,15,0,-11,5],"b|15|125":[60,500,11,14,0,-11,11],"b|15|126":[0,615,13,7,0,-7,13],"b|15|183":[154,631,6,7,0,-7,6],"b|15|8212":[631,631,15,6,0,-6,15],"b|15|8211":[36,639,8,6,0,-6,8],"b|15|8216":[330,554,6,11,0,-11,6],"b|15|8217":[337,554,6,11,0,-11,6],"b|15|8220":[977,542,10,11,0,-11,10],"b|15|8221":[988,542,10,11,0,-11,10],"b|15|215":[925,566,13,9,0,-9,13],"b|15|176":[253,554,8,11,0,-11,8],"b|15|177":[758,554,13,10,0,-10,13],"b|15|8230":[385,652,15,3,0,-3,15],"b|15|8594":[939,566,13,9,0,-9,13],"b|15|8722":[647,631,13,6,0,-6,13],"b|18|32":[0,0,0,0,0,0,6],"b|18|33":[752,515,8,13,0,-13,8],"b|18|34":[713,515,9,13,0,-13,9],"b|18|35":[675,500,15,13,0,-13,15],"b|18|36":[88,448,13,17,0,-14,13],"b|18|37":[424,500,18,13,0,-13,18],"b|18|38":[610,500,16,13,0,-13,16],"b|18|39":[891,515,6,13,0,-13,6],"b|18|40":[961,466,8,16,0,-14,8],"b|18|41":[970,466,8,16,0,-14,8],"b|18|42":[641,515,10,13,0,-13,9],"b|18|43":[131,529,15,12,0,-12,15],"b|18|44":[285,639,7,6,0,-3,7],"b|18|45":[646,623,7,7,0,-7,7],"b|18|46":[538,652,7,3,0,-3,7],"b|18|47":[241,483,7,15,0,-13,7],"b|18|48":[126,515,13,13,0,-13,13],"b|18|49":[140,515,13,13,0,-13,13],"b|18|50":[154,515,13,13,0,-13,13],"b|18|51":[168,515,13,13,0,-13,13],"b|18|52":[182,515,13,13,0,-13,13],"b|18|53":[196,515,13,13,0,-13,13],"b|18|54":[210,515,13,13,0,-13,13],"b|18|55":[224,515,13,13,0,-13,13],"b|18|56":[238,515,13,13,0,-13,13],"b|18|57":[252,515,13,13,0,-13,13],"b|18|58":[432,566,7,10,0,-10,7],"b|18|59":[817,515,7,13,0,-10,7],"b|18|60":[873,529,15,11,0,-11,15],"b|18|61":[754,566,15,9,0,-9,15],"b|18|62":[889,529,15,11,0,-11,15],"b|18|63":[652,515,10,13,0,-13,10],"b|18|64":[685,448,18,16,0,-13,18],"b|18|65":[910,500,14,13,0,-13,14],"b|18|66":[925,500,14,13,0,-13,14],"b|18|67":[266,515,13,13,0,-13,13],"b|18|68":[691,500,15,13,0,-13,15],"b|18|69":[388,515,12,13,0,-13,12],"b|18|70":[401,515,12,13,0,-13,12],"b|18|71":[707,500,15,13,0,-13,15],"b|18|72":[723,500,15,13,0,-13,15],"b|18|73":[825,515,7,13,0,-13,7],"b|18|74":[187,448,9,17,-2,-13,7],"b|18|75":[739,500,15,13,0,-13,14],"b|18|76":[596,515,11,13,0,-13,11],"b|18|77":[443,500,18,13,0,-13,18],"b|18|78":[755,500,15,13,0,-13,15],"b|18|79":[771,500,15,13,0,-13,15],"b|18|80":[280,515,13,13,0,-13,13],"b|18|81":[316,466,15,16,0,-13,15],"b|18|82":[940,500,14,13,0,-13,14],"b|18|83":[294,515,13,13,0,-13,13],"b|18|84":[308,515,13,13,0,-13,12],"b|18|85":[787,500,15,13,0,-13,15],"b|18|86":[955,500,14,13,0,-13,14],"b|18|87":[327,500,20,13,0,-13,20],"b|18|88":[970,500,14,13,0,-13,14],"b|18|89":[803,500,15,13,-1,-13,13],"b|18|90":[322,515,13,13,0,-13,13],"b|18|91":[979,466,8,16,0,-14,8],"b|18|92":[249,483,7,15,0,-13,7],"b|18|93":[988,466,8,16,0,-14,8],"b|18|94":[819,500,15,13,0,-13,15],"b|18|95":[931,646,9,4,0,0,9],"b|18|96":[137,500,9,14,0,-14,9],"b|18|97":[814,554,12,10,0,-10,12],"b|18|98":[840,483,13,14,0,-14,13],"b|18|99":[999,554,11,10,0,-10,11],"b|18|100":[854,483,13,14,0,-14,13],"b|18|101":[827,554,12,10,0,-10,12],"b|18|102":[147,500,8,14,0,-14,8],"b|18|103":[868,483,13,14,0,-10,13],"b|18|104":[882,483,13,14,0,-14,13],"b|18|105":[179,500,6,14,0,-14,6],"b|18|106":[753,428,7,18,-1,-14,6],"b|18|107":[896,483,13,14,0,-14,12],"b|18|108":[186,500,6,14,0,-14,6],"b|18|109":[555,554,19,10,0,-10,19],"b|18|110":[772,554,13,10,0,-10,13],"b|18|111":[840,554,12,10,0,-10,12],"b|18|112":[910,483,13,14,0,-10,13],"b|18|113":[924,483,13,14,0,-10,13],"b|18|114":[214,566,9,10,0,-10,9],"b|18|115":[1011,554,11,10,0,-10,11],"b|18|116":[723,515,9,13,0,-13,9],"b|18|117":[786,554,13,10,0,-10,13],"b|18|118":[853,554,12,10,0,-10,12],"b|18|119":[632,554,17,10,0,-10,17],"b|18|120":[866,554,12,10,0,-10,12],"b|18|121":[952,483,12,14,0,-10,12],"b|18|122":[23,566,10,10,0,-10,10],"b|18|123":[102,448,13,17,0,-14,13],"b|18|124":[761,428,7,18,0,-14,7],"b|18|125":[116,448,13,17,0,-14,13],"b|18|126":[112,597,15,8,0,-8,15],"b|18|183":[428,606,7,8,0,-8,7],"b|18|8212":[890,606,18,7,0,-7,18],"b|18|8211":[560,615,9,7,0,-7,9],"b|18|8216":[833,515,7,13,0,-13,7],"b|18|8217":[841,515,7,13,0,-13,7],"b|18|8220":[414,515,12,13,0,-13,12],"b|18|8221":[427,515,12,13,0,-13,12],"b|18|215":[905,529,15,11,0,-11,15],"b|18|176":[733,515,9,13,0,-13,9],"b|18|177":[921,529,15,11,0,-11,15],"b|18|8230":[366,652,18,3,0,-3,18],"b|18|8594":[714,554,15,10,0,-10,15],"b|18|8722":[925,606,15,7,0,-7,15],"b|22|32":[0,0,0,0,0,0,8],"b|22|33":[930,466,10,16,0,-16,10],"b|22|34":[895,466,11,16,0,-16,11],"b|22|35":[704,448,18,16,0,-16,18],"b|22|36":[316,428,15,19,0,-16,15],"b|22|37":[427,448,22,16,0,-16,22],"b|22|38":[607,448,19,16,0,-16,19],"b|22|39":[48,483,7,16,0,-16,7],"b|22|40":[119,387,10,20,0,-17,10],"b|22|41":[130,387,10,20,0,-17,10],"b|22|42":[834,466,12,16,0,-16,12],"b|22|43":[462,500,18,13,0,-13,18],"b|22|44":[45,623,8,7,0,-4,8],"b|22|45":[822,597,9,8,0,-8,9],"b|22|46":[1013,646,8,4,0,-4,8],"b|22|47":[715,428,9,18,0,-16,8],"b|22|48":[332,466,15,16,0,-16,15],"b|22|49":[348,466,15,16,0,-16,15],"b|22|50":[364,466,15,16,0,-16,15],"b|22|51":[380,466,15,16,0,-16,15],"b|22|52":[396,466,15,16,0,-16,15],"b|22|53":[412,466,15,16,0,-16,15],"b|22|54":[428,466,15,16,0,-16,15],"b|22|55":[444,466,15,16,0,-16,15],"b|22|56":[460,466,15,16,0,-16,15],"b|22|57":[476,466,15,16,0,-16,15],"b|22|58":[450,529,9,12,0,-12,9],"b|22|59":[215,483,9,15,0,-12,9],"b|22|60":[481,500,18,13,0,-13,18],"b|22|61":[756,529,18,11,0,-11,18],"b|22|62":[500,500,18,13,0,-13,18],"b|22|63":[807,466,13,16,0,-16,13],"b|22|64":[708,387,22,19,0,-16,22],"b|22|65":[984,448,17,16,0,-16,17],"b|22|66":[1002,448,17,16,0,-16,17],"b|22|67":[88,466,16,16,0,-16,16],"b|22|68":[723,448,18,16,0,-16,18],"b|22|69":[492,466,15,16,0,-16,15],"b|22|70":[508,466,15,16,0,-16,15],"b|22|71":[742,448,18,16,0,-16,18],"b|22|72":[761,448,18,16,0,-16,18],"b|22|73":[997,466,8,16,0,-16,8],"b|22|74":[141,387,10,20,-2,-16,8],"b|22|75":[780,448,18,16,0,-16,17],"b|22|76":[720,466,14,16,0,-16,14],"b|22|77":[450,448,22,16,0,-16,22],"b|22|78":[799,448,18,16,0,-16,18],"b|22|79":[627,448,19,16,0,-16,19],"b|22|80":[105,466,16,16,0,-16,16],"b|22|81":[292,408,19,19,0,-16,19],"b|22|82":[0,466,17,16,0,-16,17],"b|22|83":[122,466,16,16,0,-16,16],"b|22|84":[524,466,15,16,0,-16,15],"b|22|85":[818,448,18,16,0,-16,18],"b|22|86":[18,466,17,16,0,-16,17],"b|22|87":[285,448,24,16,0,-16,24],"b|22|88":[36,466,17,16,0,-16,17],"b|22|89":[837,448,18,16,-1,-16,16],"b|22|90":[139,466,16,16,0,-16,16],"b|22|91":[152,387,10,20,0,-17,10],"b|22|92":[725,428,9,18,0,-16,8],"b|22|93":[163,387,10,20,0,-17,10],"b|22|94":[856,448,18,16,0,-16,18],"b|22|95":[0,646,11,5,0,0,11],"b|22|96":[681,428,11,18,0,-18,11],"b|22|97":[147,529,15,12,0,-12,15],"b|22|98":[856,428,16,17,0,-17,16],"b|22|99":[327,529,13,12,0,-12,13],"b|22|100":[873,428,16,17,0,-17,16],"b|22|101":[163,529,15,12,0,-12,15],"b|22|102":[166,448,10,17,0,-17,10],"b|22|103":[890,428,16,17,0,-12,16],"b|22|104":[907,428,16,17,0,-17,16],"b|22|105":[197,448,8,17,0,-17,8],"b|22|106":[490,362,9,22,-1,-17,8],"b|22|107":[924,428,16,17,0,-17,15],"b|22|108":[206,448,8,17,0,-17,8],"b|22|109":[939,515,23,12,0,-12,23],"b|22|110":[81,529,16,12,0,-12,16],"b|22|111":[179,529,15,12,0,-12,15],"b|22|112":[941,428,16,17,0,-12,16],"b|22|113":[958,428,16,17,0,-12,16],"b|22|114":[407,529,11,12,0,-12,11],"b|22|115":[341,529,13,12,0,-12,13],"b|22|116":[193,483,11,15,0,-15,11],"b|22|117":[98,529,16,12,0,-12,16],"b|22|118":[195,529,15,12,0,-12,14],"b|22|119":[22,529,20,12,0,-12,20],"b|22|120":[256,529,14,12,0,-12,14],"b|22|121":[45,448,14,17,0,-12,14],"b|22|122":[355,529,13,12,0,-12,13],"b|22|123":[0,387,16,20,0,-17,16],"b|22|124":[500,362,8,22,0,-17,8],"b|22|125":[17,387,16,20,0,-17,16],"b|22|126":[613,554,18,10,0,-10,18],"b|22|183":[359,566,8,10,0,-10,8],"b|22|8212":[0,597,22,8,0,-8,22],"b|22|8211":[379,597,11,8,0,-8,11],"b|22|8216":[1006,466,8,16,0,-16,8],"b|22|8217":[1015,466,8,16,0,-16,8],"b|22|8220":[735,466,14,16,0,-16,14],"b|22|8221":[750,466,14,16,0,-16,14],"b|22|215":[519,500,18,13,0,-13,18],"b|22|176":[907,466,11,16,0,-16,11],"b|22|177":[502,483,18,14,0,-14,18],"b|22|8230":[781,646,22,4,0,-4,22],"b|22|8594":[538,500,18,13,0,-13,18],"b|22|8722":[42,597,18,8,0,-8,18],"b|26|32":[0,0,0,0,0,0,9],"b|26|33":[491,428,12,19,0,-19,12],"b|26|34":[363,428,14,19,0,-19,14],"b|26|35":[731,387,22,19,0,-19,22],"b|26|36":[20,362,18,24,0,-20,18],"b|26|37":[413,387,26,19,0,-19,26],"b|26|38":[543,387,23,19,0,-19,23],"b|26|39":[575,428,8,19,0,-19,8],"b|26|40":[267,362,12,23,0,-20,12],"b|26|41":[280,362,12,23,0,-20,12],"b|26|42":[378,428,14,19,0,-19,14],"b|26|43":[812,428,22,17,0,-17,22],"b|26|44":[520,577,10,9,0,-5,10],"b|26|45":[0,566,11,10,0,-10,11],"b|26|46":[56,646,10,5,0,-5,10],"b|26|47":[630,362,10,21,0,-19,10],"b|26|48":[604,408,18,19,0,-19,18],"b|26|49":[623,408,18,19,0,-19,18],"b|26|50":[642,408,18,19,0,-19,18],"b|26|51":[661,408,18,19,0,-19,18],"b|26|52":[680,408,18,19,0,-19,18],"b|26|53":[699,408,18,19,0,-19,18],"b|26|54":[718,408,18,19,0,-19,18],"b|26|55":[737,408,18,19,0,-19,18],"b|26|56":[756,408,18,19,0,-19,18],"b|26|57":[775,408,18,19,0,-19,18],"b|26|58":[116,500,10,14,0,-14,10],"b|26|59":[704,428,10,18,0,-14,10],"b|26|60":[473,448,22,16,0,-16,22],"b|26|61":[304,500,22,13,0,-13,22],"b|26|62":[496,448,22,16,0,-16,22],"b|26|63":[332,428,15,19,0,-19,15],"b|26|64":[217,362,26,23,0,-19,26],"b|26|65":[84,408,20,19,0,-19,20],"b|26|66":[105,408,20,19,0,-19,20],"b|26|67":[312,408,19,19,0,-19,19],"b|26|68":[754,387,22,19,0,-19,22],"b|26|69":[794,408,18,19,0,-19,18],"b|26|70":[813,408,18,19,0,-19,18],"b|26|71":[915,387,21,19,0,-19,21],"b|26|72":[777,387,22,19,0,-19,22],"b|26|73":[515,428,10,19,0,-19,10],"b|26|74":[125,362,12,24,-2,-19,10],"b|26|75":[937,387,21,19,0,-19,20],"b|26|76":[144,428,17,19,0,-19,17],"b|26|77":[440,387,26,19,0,-19,26],"b|26|78":[800,387,22,19,0,-19,22],"b|26|79":[823,387,22,19,0,-19,22],"b|26|80":[332,408,19,19,0,-19,19],"b|26|81":[244,362,22,23,0,-19,22],"b|26|82":[126,408,20,19,0,-19,20],"b|26|83":[352,408,19,19,0,-19,19],"b|26|84":[832,408,18,19,0,-19,18],"b|26|85":[959,387,21,19,0,-19,21],"b|26|86":[147,408,20,19,0,-19,20],"b|26|87":[327,387,29,19,0,-19,29],"b|26|88":[168,408,20,19,0,-19,20],"b|26|89":[981,387,21,19,-1,-19,19],"b|26|90":[372,408,19,19,0,-19,19],"b|26|91":[293,362,12,23,0,-20,12],"b|26|92":[641,362,10,21,0,-19,10],"b|26|93":[306,362,12,23,0,-20,12],"b|26|94":[846,387,22,19,0,-19,22],"b|26|95":[661,631,13,6,0,0,13],"b|26|96":[616,362,13,21,0,-21,13],"b|26|97":[521,483,18,14,0,-14,18],"b|26|98":[887,362,19,20,0,-20,19],"b|26|99":[747,483,15,14,0,-14,15],"b|26|100":[907,362,19,20,0,-20,19],"b|26|101":[540,483,18,14,0,-14,18],"b|26|102":[95,387,12,20,0,-20,11],"b|26|103":[392,408,19,19,0,-14,19],"b|26|104":[927,362,19,20,0,-20,19],"b|26|105":[214,387,9,20,0,-20,9],"b|26|106":[969,336,10,25,-1,-20,9],"b|26|107":[947,362,18,20,0,-20,17],"b|26|108":[224,387,9,20,0,-20,9],"b|26|109":[300,483,27,14,0,-14,27],"b|26|110":[424,483,19,14,0,-14,19],"b|26|111":[559,483,18,14,0,-14,18],"b|26|112":[412,408,19,19,0,-14,19],"b|26|113":[432,408,19,19,0,-14,19],"b|26|114":[938,483,13,14,0,-14,13],"b|26|115":[763,483,15,14,0,-14,15],"b|26|116":[656,428,12,18,0,-18,12],"b|26|117":[444,483,19,14,0,-14,19],"b|26|118":[578,483,17,14,0,-14,17],"b|26|119":[354,483,24,14,0,-14,24],"b|26|120":[596,483,17,14,0,-14,17],"b|26|121":[162,428,17,19,0,-14,17],"b|26|122":[779,483,15,14,0,-14,15],"b|26|123":[1000,336,19,24,0,-20,19],"b|26|124":[715,307,10,26,0,-20,10],"b|26|125":[0,362,19,24,0,-20,19],"b|26|126":[986,515,22,12,0,-12,22],"b|26|183":[999,542,10,11,0,-11,10],"b|26|8212":[505,554,26,10,0,-10,26],"b|26|8211":[800,554,13,10,0,-10,13],"b|26|8216":[526,428,10,19,0,-19,10],"b|26|8217":[537,428,10,19,0,-19,10],"b|26|8220":[180,428,17,19,0,-19,17],"b|26|8221":[198,428,17,19,0,-19,17],"b|26|215":[519,448,22,16,0,-16,22],"b|26|176":[464,428,13,19,0,-19,13],"b|26|177":[542,448,22,16,0,-16,22],"b|26|8230":[914,639,26,5,0,-5,26],"b|26|8594":[379,483,22,14,0,-14,22],"b|26|8722":[532,554,22,10,0,-10,22],"b|34|32":[0,0,0,0,0,0,12],"b|34|33":[910,336,16,25,0,-25,16],"b|34|34":[854,336,18,25,0,-25,18],"b|34|35":[957,307,28,25,0,-25,28],"b|34|36":[452,272,24,31,0,-26,24],"b|34|37":[826,307,34,25,0,-25,34],"b|34|38":[896,307,30,25,0,-25,30],"b|34|39":[980,336,10,25,0,-25,10],"b|34|40":[674,272,16,30,0,-26,16],"b|34|41":[691,272,16,30,0,-26,16],"b|34|42":[873,336,18,25,0,-25,18],"b|34|43":[414,362,28,22,0,-22,28],"b|34|44":[112,542,13,11,0,-6,13],"b|34|45":[985,500,14,13,0,-13,14],"b|34|46":[675,631,13,6,0,-6,13],"b|34|47":[59,307,13,28,0,-25,12],"b|34|48":[416,336,24,25,0,-25,24],"b|34|49":[441,336,24,25,0,-25,24],"b|34|50":[466,336,24,25,0,-25,24],"b|34|51":[491,336,24,25,0,-25,24],"b|34|52":[516,336,24,25,0,-25,24],"b|34|53":[541,336,24,25,0,-25,24],"b|34|54":[566,336,24,25,0,-25,24],"b|34|55":[591,336,24,25,0,-25,24],"b|34|56":[616,336,24,25,0,-25,24],"b|34|57":[641,336,24,25,0,-25,24],"b|34|58":[393,428,14,19,0,-19,14],"b|34|59":[110,362,14,24,0,-19,14],"b|34|60":[805,362,28,20,0,-20,28],"b|34|61":[783,428,28,17,0,-17,28],"b|34|62":[834,362,28,20,0,-20,28],"b|34|63":[833,336,20,25,0,-25,20],"b|34|64":[609,272,34,30,0,-25,34],"b|34|65":[174,336,27,25,0,-25,26],"b|34|66":[230,336,26,25,0,-25,26],"b|34|67":[338,336,25,25,0,-25,25],"b|34|68":[986,307,28,25,0,-25,28],"b|34|69":[716,336,23,25,0,-25,23],"b|34|70":[740,336,23,25,0,-25,23],"b|34|71":[0,336,28,25,0,-25,28],"b|34|72":[29,336,28,25,0,-25,28],"b|34|73":[927,336,13,25,0,-25,13],"b|34|74":[436,272,15,32,-2,-25,13],"b|34|75":[58,336,28,25,0,-25,26],"b|34|76":[764,336,22,25,0,-25,22],"b|34|77":[861,307,34,25,0,-25,34],"b|34|78":[87,336,28,25,0,-25,28],"b|34|79":[927,307,29,25,0,-25,29],"b|34|80":[364,336,25,25,0,-25,25],"b|34|81":[644,272,29,30,0,-25,29],"b|34|82":[257,336,26,25,0,-25,26],"b|34|83":[666,336,24,25,0,-25,24],"b|34|84":[691,336,24,25,0,-25,23],"b|34|85":[116,336,28,25,0,-25,28],"b|34|86":[202,336,27,25,0,-25,26],"b|34|87":[787,307,38,25,0,-25,38],"b|34|88":[284,336,26,25,0,-25,26],"b|34|89":[311,336,26,25,-1,-25,25],"b|34|90":[390,336,25,25,0,-25,25],"b|34|91":[708,272,16,30,0,-26,16],"b|34|92":[73,307,13,28,0,-25,12],"b|34|93":[725,272,16,30,0,-26,16],"b|34|94":[145,336,28,25,0,-25,28],"b|34|95":[61,597,17,8,0,0,17],"b|34|96":[257,307,17,27,0,-27,17],"b|34|97":[567,387,23,19,0,-19,23],"b|34|98":[454,307,24,26,0,-26,24],"b|34|99":[189,408,20,19,0,-19,20],"b|34|100":[479,307,24,26,0,-26,24],"b|34|101":[591,387,23,19,0,-19,23],"b|34|102":[672,307,16,26,0,-26,15],"b|34|103":[504,307,24,26,0,-19,24],"b|34|104":[529,307,24,26,0,-26,24],"b|34|105":[689,307,12,26,0,-26,12],"b|34|106":[370,272,14,33,-2,-26,12],"b|34|107":[554,307,24,26,0,-26,23],"b|34|108":[702,307,12,26,0,-26,12],"b|34|109":[259,387,35,19,0,-19,35],"b|34|110":[493,387,24,19,0,-19,24],"b|34|111":[615,387,23,19,0,-19,23],"b|34|112":[579,307,24,26,0,-19,24],"b|34|113":[604,307,24,26,0,-19,24],"b|34|114":[216,428,17,19,0,-19,17],"b|34|115":[210,408,20,19,0,-19,20],"b|34|116":[93,362,16,24,0,-24,16],"b|34|117":[518,387,24,19,0,-19,24],"b|34|118":[869,387,22,19,0,-19,22],"b|34|119":[295,387,31,19,0,-19,31],"b|34|120":[892,387,22,19,0,-19,22],"b|34|121":[629,307,22,26,0,-19,22],"b|34|122":[231,408,20,19,0,-19,20],"b|34|123":[477,272,24,31,0,-26,24],"b|34|124":[140,272,12,34,0,-26,12],"b|34|125":[502,272,24,31,0,-26,24],"b|34|126":[70,483,28,15,0,-15,28],"b|34|183":[179,483,13,15,0,-15,13],"b|34|8212":[217,500,34,13,0,-13,34],"b|34|8211":[575,500,17,13,0,-13,17],"b|34|8216":[941,336,13,25,0,-25,13],"b|34|8217":[955,336,13,25,0,-25,13],"b|34|8220":[787,336,22,25,0,-25,22],"b|34|8221":[810,336,22,25,0,-25,22],"b|34|215":[525,362,28,21,0,-21,28],"b|34|176":[892,336,17,25,0,-25,17],"b|34|177":[554,362,28,21,0,-21,28],"b|34|8230":[561,631,34,6,0,-6,34],"b|34|8594":[357,387,28,19,0,-19,28],"b|34|8722":[252,500,28,13,0,-13,28],"b|48|32":[0,0,0,0,0,0,17],"b|48|33":[812,236,22,35,0,-35,22],"b|48|34":[786,236,25,35,0,-35,25],"b|48|35":[44,272,40,34,0,-34,40],"b|48|36":[183,153,33,43,0,-36,33],"b|48|37":[578,153,48,37,0,-36,48],"b|48|38":[627,153,42,37,0,-36,42],"b|48|39":[892,236,15,35,0,-35,15],"b|48|40":[217,153,22,43,0,-36,22],"b|48|41":[240,153,22,43,0,-36,22],"b|48|42":[532,198,25,36,0,-36,25],"b|48|43":[527,272,40,30,0,-30,40],"b|48|44":[875,448,18,16,0,-9,18],"b|48|45":[835,428,20,17,0,-17,20],"b|48|46":[703,566,18,9,0,-9,18],"b|48|47":[413,153,18,39,0,-35,18],"b|48|48":[0,198,33,37,0,-36,33],"b|48|49":[455,236,33,35,0,-35,33],"b|48|50":[398,198,33,36,0,-36,33],"b|48|51":[34,198,33,37,0,-36,33],"b|48|52":[489,236,33,35,0,-35,33],"b|48|53":[432,198,33,36,0,-35,33],"b|48|54":[68,198,33,37,0,-36,33],"b|48|55":[523,236,33,35,0,-35,33],"b|48|56":[102,198,33,37,0,-36,33],"b|48|57":[136,198,33,37,0,-36,33],"b|48|58":[652,307,19,26,0,-26,19],"b|48|59":[350,272,19,33,0,-26,19],"b|48|60":[793,272,40,29,0,-29,40],"b|48|61":[149,362,40,23,0,-23,40],"b|48|62":[834,272,40,29,0,-29,40],"b|48|63":[757,236,28,35,0,-35,28],"b|48|64":[309,153,48,42,0,-34,48],"b|48|65":[81,236,37,35,0,-35,37],"b|48|66":[119,236,37,35,0,-35,37],"b|48|67":[752,153,35,37,0,-36,35],"b|48|68":[827,198,40,35,0,-35,40],"b|48|69":[557,236,33,35,0,-35,33],"b|48|70":[591,236,33,35,0,-35,33],"b|48|71":[712,153,39,37,0,-36,39],"b|48|72":[868,198,40,35,0,-35,40],"b|48|73":[835,236,18,35,0,-35,18],"b|48|74":[676,61,21,45,-3,-35,18],"b|48|75":[41,236,39,35,0,-35,37],"b|48|76":[725,236,31,35,0,-35,31],"b|48|77":[694,198,48,35,0,-35,48],"b|48|78":[909,198,40,35,0,-35,40],"b|48|79":[670,153,41,37,0,-36,41],"b|48|80":[383,236,35,35,0,-35,35],"b|48|81":[141,153,41,43,0,-36,41],"b|48|82":[157,236,37,35,0,-35,37],"b|48|83":[788,153,35,37,0,-36,35],"b|48|84":[625,236,33,35,0,-35,33],"b|48|85":[323,198,39,36,0,-35,39],"b|48|86":[195,236,37,35,0,-35,37],"b|48|87":[640,198,53,35,0,-35,53],"b|48|88":[233,236,37,35,0,-35,37],"b|48|89":[271,236,37,35,-1,-35,35],"b|48|90":[419,236,35,35,0,-35,35],"b|48|91":[263,153,22,43,0,-36,22],"b|48|92":[432,153,18,39,0,-35,18],"b|48|93":[286,153,22,43,0,-36,22],"b|48|94":[950,198,40,35,0,-35,40],"b|48|95":[665,529,24,11,0,0,24],"b|48|96":[451,153,24,38,0,-38,24],"b|48|97":[984,272,32,28,0,-27,32],"b|48|98":[824,153,34,37,0,-36,34],"b|48|99":[30,307,28,28,0,-27,28],"b|48|100":[859,153,34,37,0,-36,34],"b|48|101":[916,272,33,28,0,-27,33],"b|48|102":[583,198,22,36,0,-36,21],"b|48|103":[894,153,34,37,0,-27,34],"b|48|104":[363,198,34,36,0,-36,34],"b|48|105":[606,198,16,36,0,-36,16],"b|48|106":[458,61,18,46,-2,-36,16],"b|48|107":[466,198,33,36,0,-36,32],"b|48|108":[623,198,16,36,0,-36,16],"b|48|109":[87,307,50,27,0,-27,50],"b|48|110":[138,307,34,27,0,-27,34],"b|48|111":[950,272,33,28,0,-27,33],"b|48|112":[929,153,34,37,0,-27,34],"b|48|113":[964,153,34,37,0,-27,34],"b|48|114":[208,307,24,27,0,-27,24],"b|48|115":[0,307,29,28,0,-27,29],"b|48|116":[116,272,23,34,0,-34,23],"b|48|117":[173,307,34,27,0,-26,34],"b|48|118":[361,307,31,26,0,-26,31],"b|48|119":[275,307,44,26,0,-26,44],"b|48|120":[393,307,31,26,0,-26,31],"b|48|121":[500,198,31,36,0,-26,31],"b|48|122":[425,307,28,26,0,-26,28],"b|48|123":[885,108,34,44,0,-36,34],"b|48|124":[507,0,18,48,0,-37,18],"b|48|125":[920,108,34,44,0,-36,34],"b|48|126":[733,362,40,20,0,-20,40],"b|48|183":[583,362,18,21,0,-21,18],"b|48|8212":[236,448,48,16,0,-16,48],"b|48|8211":[310,448,24,16,0,-16,24],"b|48|8216":[854,236,18,35,0,-35,18],"b|48|8217":[873,236,18,35,0,-35,18],"b|48|8220":[659,236,32,35,0,-35,32],"b|48|8221":[692,236,32,35,0,-35,32],"b|48|215":[875,272,40,29,0,-29,40],"b|48|176":[558,198,24,36,0,-36,24],"b|48|177":[568,272,40,30,0,-30,40],"b|48|8230":[631,566,48,9,0,-9,48],"b|48|8594":[320,307,40,26,0,-26,40],"b|48|8722":[592,428,40,18,0,-18,40],"b|60|32":[0,0,0,0,0,0,21],"b|60|33":[987,108,27,44,0,-44,27],"b|60|34":[955,108,31,44,0,-44,31],"b|60|35":[90,153,50,43,0,-43,50],"b|60|36":[162,0,42,55,0,-46,42],"b|60|37":[746,0,60,46,0,-45,60],"b|60|38":[807,0,52,46,0,-45,52],"b|60|39":[71,153,18,44,0,-44,18],"b|60|40":[318,0,27,53,0,-46,27],"b|60|41":[346,0,27,53,0,-46,27],"b|60|42":[613,61,31,45,0,-45,31],"b|60|43":[476,153,50,37,0,-37,50],"b|60|44":[863,362,23,20,0,-11,23],"b|60|45":[443,362,25,22,0,-22,25],"b|60|46":[690,529,23,11,0,-11,23],"b|60|47":[430,0,22,49,0,-44,22],"b|60|48":[88,61,42,46,0,-45,42],"b|60|49":[475,108,42,44,0,-44,42],"b|60|50":[527,61,42,45,0,-45,42],"b|60|51":[131,61,42,46,0,-45,42],"b|60|52":[518,108,42,44,0,-44,42],"b|60|53":[570,61,42,45,0,-44,42],"b|60|54":[174,61,42,46,0,-45,42],"b|60|55":[561,108,42,44,0,-44,42],"b|60|56":[217,61,42,46,0,-45,42],"b|60|57":[260,61,42,46,0,-45,42],"b|60|58":[325,272,24,33,0,-33,24],"b|60|59":[388,153,24,42,0,-33,24],"b|60|60":[170,198,50,36,0,-36,50],"b|60|61":[742,272,50,29,0,-29,50],"b|60|62":[221,198,50,36,0,-36,50],"b|60|63":[849,108,35,44,0,-44,35],"b|60|64":[257,0,60,53,0,-42,60],"b|60|65":[101,108,47,44,0,-44,46],"b|60|66":[197,108,46,44,0,-44,46],"b|60|67":[962,0,44,46,0,-45,44],"b|60|68":[826,61,50,44,0,-44,50],"b|60|69":[604,108,41,44,0,-44,41],"b|60|70":[646,108,41,44,0,-44,41],"b|60|71":[912,0,49,46,0,-45,49],"b|60|72":[877,61,50,44,0,-44,50],"b|60|73":[48,153,22,44,0,-44,22],"b|60|74":[47,0,26,56,-4,-44,22],"b|60|75":[51,108,49,44,0,-44,46],"b|60|76":[810,108,38,44,0,-44,38],"b|60|77":[765,61,60,44,0,-44,60],"b|60|78":[928,61,50,44,0,-44,50],"b|60|79":[860,0,51,46,0,-45,51],"b|60|80":[385,108,44,44,0,-44,44],"b|60|81":[205,0,51,54,0,-45,51],"b|60|82":[244,108,46,44,0,-44,46],"b|60|83":[0,61,43,46,0,-45,43],"b|60|84":[688,108,41,44,0,-44,41],"b|60|85":[477,61,49,45,0,-44,49],"b|60|86":[149,108,47,44,0,-44,46],"b|60|87":[698,61,66,44,0,-44,66],"b|60|88":[291,108,46,44,0,-44,46],"b|60|89":[338,108,46,44,-1,-44,43],"b|60|90":[430,108,44,44,0,-44,44],"b|60|91":[374,0,27,53,0,-46,27],"b|60|92":[453,0,22,49,0,-44,22],"b|60|93":[402,0,27,53,0,-46,27],"b|60|94":[0,108,50,44,0,-44,50],"b|60|95":[269,483,30,14,0,0,30],"b|60|96":[476,0,30,48,0,-48,30],"b|60|97":[0,236,40,35,0,-34,40],"b|60|98":[526,0,43,47,0,-46,43],"b|60|99":[309,236,36,35,0,-34,36],"b|60|100":[570,0,43,47,0,-46,43],"b|60|101":[743,198,41,35,0,-34,41],"b|60|102":[386,61,27,46,0,-46,26],"b|60|103":[614,0,43,47,0,-34,43],"b|60|104":[44,61,43,46,0,-46,43],"b|60|105":[414,61,21,46,0,-46,21],"b|60|106":[23,0,23,59,-2,-46,21],"b|60|107":[303,61,42,46,0,-46,40],"b|60|108":[436,61,21,46,0,-46,21],"b|60|109":[908,236,63,34,0,-34,63],"b|60|110":[972,236,43,34,0,-34,43],"b|60|111":[785,198,41,35,0,-34,41],"b|60|112":[658,0,43,47,0,-34,43],"b|60|113":[702,0,43,47,0,-34,43],"b|60|114":[85,272,30,34,0,-34,30],"b|60|115":[346,236,36,35,0,-34,36],"b|60|116":[358,153,29,42,0,-42,29],"b|60|117":[0,272,43,34,0,-33,43],"b|60|118":[209,272,39,33,0,-33,39],"b|60|119":[153,272,55,33,0,-33,55],"b|60|120":[249,272,39,33,0,-33,39],"b|60|121":[346,61,39,46,0,-33,39],"b|60|122":[289,272,35,33,0,-33,35],"b|60|123":[74,0,43,55,0,-46,43],"b|60|124":[0,0,22,60,0,-46,22],"b|60|125":[118,0,43,55,0,-46,43],"b|60|126":[736,307,50,25,0,-25,50],"b|60|183":[233,307,23,27,0,-27,23],"b|60|8212":[672,362,60,20,0,-20,60],"b|60|8211":[774,362,30,20,0,-20,30],"b|60|8216":[0,153,23,44,0,-44,23],"b|60|8217":[24,153,23,44,0,-44,23],"b|60|8220":[730,108,39,44,0,-44,39],"b|60|8221":[770,108,39,44,0,-44,39],"b|60|215":[272,198,50,36,0,-36,50],"b|60|176":[645,61,30,45,0,-45,30],"b|60|177":[527,153,50,37,0,-37,50],"b|60|8230":[604,529,60,11,0,-11,60],"b|60|8594":[385,272,50,32,0,-32,50],"b|60|8722":[363,362,50,22,0,-22,50]}
 
-# ---------------- scene art ----------------
-# Each art function draws into (x, y, w, h). Stylised vector scenes.
+# ---------------- drawn scenes ----------------
+# Every scene paints into (x, y, w, h) with flat vector shapes.
 
 def art_reko(cv, x, y, w, h, big=False):
+    # Desert mine at dusk: sun, dunes, compound blocks, truck wheels,
+    # and a helicopter overhead.
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (255, 186, 110), (196, 110, 52))
-    cv.circle(x + int(w * 0.78), y + int(h * 0.30), max(8, h // 5), (255, 236, 180))
-    cv.poly([(x, y + h), (x + int(w * 0.30), y + int(h * 0.55)),
-             (x + int(w * 0.55), y + h)], (214, 164, 96))
-    cv.poly([(x + int(w * 0.40), y + h), (x + int(w * 0.72), y + int(h * 0.62)),
-             (x + w, y + h)], (196, 142, 78))
-    cv.rect(x + int(w * 0.06), y + int(h * 0.62), int(w * 0.20), int(h * 0.22), (70, 58, 44))
-    cv.rect(x + int(w * 0.30), y + int(h * 0.68), int(w * 0.16), int(h * 0.16), (58, 48, 38))
-    cv.rect(x + int(w * 0.10), y + int(h * 0.80), int(w * 0.10), int(h * 0.08), (52, 44, 34))
-    cv.rect(x + int(w * 0.24), y + int(h * 0.80), int(w * 0.10), int(h * 0.08), (52, 44, 34))
-    cv.circle(x + int(w * 0.13), y + int(h * 0.90), 3, (20, 20, 20))
-    cv.circle(x + int(w * 0.17), y + int(h * 0.90), 3, (20, 20, 20))
-    cv.circle(x + int(w * 0.27), y + int(h * 0.90), 3, (20, 20, 20))
-    cv.circle(x + int(w * 0.31), y + int(h * 0.90), 3, (20, 20, 20))
+    cv.circle(fx(0.78), fy(0.30), max(8, h // 5), (255, 236, 180))
+    cv.poly([(fx(0.0), fy(1.0)), (fx(0.30), fy(0.55)), (fx(0.55), fy(1.0))], (214, 164, 96))
+    cv.poly([(fx(0.40), fy(1.0)), (fx(0.72), fy(0.62)), (x + w, fy(1.0))], (196, 142, 78))
+    cv.rect(fx(0.06), fy(0.62), int(w * 0.20), int(h * 0.22), (70, 58, 44))
+    cv.rect(fx(0.30), fy(0.68), int(w * 0.16), int(h * 0.16), (58, 48, 38))
+    for wx in (0.10, 0.24):
+        cv.rect(fx(wx), fy(0.80), int(w * 0.10), int(h * 0.08), (52, 44, 34))
+    for wx in (0.13, 0.17, 0.27, 0.31):
+        cv.circle(fx(wx), fy(0.90), 3, (20, 20, 20))
     # helicopter
-    hx, hy = x + int(w * 0.58), y + int(h * 0.26)
+    hx, hy = fx(0.58), fy(0.26)
     cv.ellipse(hx, hy, 9, 4, (40, 36, 30))
     cv.line(hx + 8, hy, hx + 18, hy - 3, (40, 36, 30), 2)
     cv.line(hx - 12, hy - 6, hx + 12, hy - 6, (40, 36, 30), 1)
@@ -246,10 +261,11 @@ def art_reko(cv, x, y, w, h, big=False):
 
 
 def art_f16(cv, x, y, w, h):
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (140, 185, 225), (200, 225, 240))
-    cv.ellipse(x + int(w * 0.15), y + int(h * 0.20), 14, 5, WHITE)
-    cv.ellipse(x + int(w * 0.65), y + int(h * 0.70), 16, 5, WHITE)
-    cv.ellipse(x + int(w * 0.75), y + int(h * 0.15), 10, 4, WHITE)
+    for cx, cy, rx, ry in ((0.15, 0.20, 14, 5), (0.65, 0.70, 16, 5), (0.75, 0.15, 10, 4)):
+        cv.ellipse(fx(cx), fy(cy), rx, ry, WHITE)
     jx, jy = x + w // 2, y + h // 2
     cv.poly([(jx - 16, jy), (jx + 14, jy - 3), (jx + 18, jy), (jx + 14, jy + 3),
              (jx - 16, jy + 2), (jx - 8, jy + 8), (jx - 6, jy), (jx - 8, jy - 8)],
@@ -258,209 +274,225 @@ def art_f16(cv, x, y, w, h):
         cv.set(jx - 20 - i * 3, jy + 1, (200, 200, 205))
         cv.set(jx - 20 - i * 3, jy + 2, (200, 200, 205))
     # sea below, burning tanker at right
-    cv.rect(x, y + int(h * 0.78), w, int(h * 0.22), (52, 110, 160))
-    cv.poly([(x + int(w * 0.68), y + int(h * 0.78)), (x + int(w * 0.72), y + int(h * 0.60)),
-             (x + int(w * 0.76), y + int(h * 0.78))], (255, 150, 30))
-    cv.poly([(x + int(w * 0.74), y + int(h * 0.78)), (x + int(w * 0.77), y + int(h * 0.64)),
-             (x + int(w * 0.80), y + int(h * 0.78))], (255, 210, 60))
-    cv.rect(x + int(w * 0.60), y + int(h * 0.72), int(w * 0.28), int(h * 0.08), (24, 28, 34))
+    cv.rect(x, fy(0.78), w, int(h * 0.22), (52, 110, 160))
+    cv.poly([(fx(0.68), fy(0.78)), (fx(0.72), fy(0.60)), (fx(0.76), fy(0.78))], (255, 150, 30))
+    cv.poly([(fx(0.74), fy(0.78)), (fx(0.77), fy(0.64)), (fx(0.80), fy(0.78))], (255, 210, 60))
+    cv.rect(fx(0.60), fy(0.72), int(w * 0.28), int(h * 0.08), (24, 28, 34))
 
 
 def art_tunnel(cv, x, y, w, h):
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.rect(x, y, w, h, (34, 34, 40))
-    cv.ellipse(x + w // 2, y + h // 2 + 4, w // 3, h // 2, (12, 12, 14))
-    cv.ellipse(x + w // 2, y + h // 2 + 4, w // 4, int(h * 0.36), (58, 58, 66))
-    cv.circle(x + int(w * 0.30), y + int(h * 0.22), 7, (120, 120, 128))
-    cv.circle(x + int(w * 0.42), y + int(h * 0.12), 9, (140, 140, 148))
-    cv.circle(x + int(w * 0.55), y + int(h * 0.20), 6, (120, 120, 128))
-    cv.rect(x, y + int(h * 0.78), w, int(h * 0.22), (22, 22, 26))
-    cv.rect(x + int(w * 0.55), y + int(h * 0.62), int(w * 0.30), int(h * 0.16), (120, 60, 30))
-    cv.rect(x + int(w * 0.85), y + int(h * 0.66), int(w * 0.08), int(h * 0.12), (90, 50, 26))
-    cv.poly([(x + int(w * 0.60), y + int(h * 0.62)), (x + int(w * 0.65), y + int(h * 0.40)),
-             (x + int(w * 0.70), y + int(h * 0.62))], (255, 150, 30))
-    cv.poly([(x + int(w * 0.70), y + int(h * 0.62)), (x + int(w * 0.75), y + int(h * 0.46)),
-             (x + int(w * 0.80), y + int(h * 0.62))], (255, 210, 60))
+    cx, cy = x + w // 2, y + h // 2 + 4
+    cv.ellipse(cx, cy, w // 3, h // 2, (12, 12, 14))
+    cv.ellipse(cx, cy, w // 4, int(h * 0.36), (58, 58, 66))
+    for lx, ly, lr, lc in ((0.30, 0.22, 7, (120, 120, 128)),
+                           (0.42, 0.12, 9, (140, 140, 148)),
+                           (0.55, 0.20, 6, (120, 120, 128))):
+        cv.circle(fx(lx), fy(ly), lr, lc)
+    cv.rect(x, fy(0.78), w, int(h * 0.22), (22, 22, 26))
+    cv.rect(fx(0.55), fy(0.62), int(w * 0.30), int(h * 0.16), (120, 60, 30))
+    cv.rect(fx(0.85), fy(0.66), int(w * 0.08), int(h * 0.12), (90, 50, 26))
+    cv.poly([(fx(0.60), fy(0.62)), (fx(0.65), fy(0.40)), (fx(0.70), fy(0.62))], (255, 150, 30))
+    cv.poly([(fx(0.70), fy(0.62)), (fx(0.75), fy(0.46)), (fx(0.80), fy(0.62))], (255, 210, 60))
 
 
 def art_forthood(cv, x, y, w, h):
     # Fort Hood gate at dawn; flag at half-staff; tasteful, no gore.
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (250, 190, 130), (150, 110, 90))
-    cv.circle(x + int(w * 0.82), y + int(h * 0.24), 9, (255, 240, 190))
+    cv.circle(fx(0.82), fy(0.24), 9, (255, 240, 190))
     # gate posts + arch
-    cv.rect(x + int(w * 0.10), y + int(h * 0.30), int(w * 0.06), int(h * 0.55), (60, 55, 50))
-    cv.rect(x + int(w * 0.84), y + int(h * 0.30), int(w * 0.06), int(h * 0.55), (60, 55, 50))
-    cv.rect(x + int(w * 0.10), y + int(h * 0.30), int(w * 0.80), int(h * 0.08), (70, 64, 56))
-    cv.rect(x + int(w * 0.16), y + int(h * 0.30), int(w * 0.68), 2, (200, 170, 40))
+    for gx in (0.10, 0.84):
+        cv.rect(fx(gx), fy(0.30), int(w * 0.06), int(h * 0.55), (60, 55, 50))
+    cv.rect(fx(0.10), fy(0.30), int(w * 0.80), int(h * 0.08), (70, 64, 56))
+    cv.rect(fx(0.16), fy(0.30), int(w * 0.68), 2, (200, 170, 40))
     # flag pole, flag at half-staff
-    cv.line(x + int(w * 0.50), y + int(h * 0.08), x + int(w * 0.50), y + int(h * 0.62), (50, 48, 44), 2)
-    cv.rect(x + int(w * 0.50), y + int(h * 0.16), int(w * 0.16), int(h * 0.10), (178, 34, 34))
-    cv.rect(x + int(w * 0.50), y + int(h * 0.20), int(w * 0.16), 2, WHITE)
-    cv.rect(x + int(w * 0.50), y + int(h * 0.24), int(w * 0.16), 2, WHITE)
+    pole = fx(0.50)
+    cv.line(pole, fy(0.08), pole, fy(0.62), (50, 48, 44), 2)
+    cv.rect(pole, fy(0.16), int(w * 0.16), int(h * 0.10), (178, 34, 34))
+    cv.rect(pole, fy(0.20), int(w * 0.16), 2, WHITE)
+    cv.rect(pole, fy(0.24), int(w * 0.16), 2, WHITE)
     # road + honour guard silhouettes
-    cv.rect(x, y + int(h * 0.85), w, int(h * 0.15), (52, 50, 48))
+    cv.rect(x, fy(0.85), w, int(h * 0.15), (52, 50, 48))
     for i in range(5):
-        cx = x + int(w * (0.22 + i * 0.14))
-        cv.circle(cx, y + int(h * 0.74), 4, (30, 30, 34))
-        cv.rect(cx - 4, y + int(h * 0.76), 8, int(h * 0.12), (30, 30, 34))
+        cx = fx(0.22 + i * 0.14)
+        cv.circle(cx, fy(0.74), 4, (30, 30, 34))
+        cv.rect(cx - 4, fy(0.76), 8, int(h * 0.12), (30, 30, 34))
 
 
 def art_gambia(cv, x, y, w, h):
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (170, 210, 235), (235, 225, 190))
-    cv.circle(x + int(w * 0.85), y + int(h * 0.20), 8, (255, 220, 90))
-    cv.rect(x + int(w * 0.08), y + int(h * 0.55), int(w * 0.22), int(h * 0.28), (245, 245, 240))
-    cv.rect(x + int(w * 0.13), y + int(h * 0.55), int(w * 0.12), 3, (40, 40, 40))
+    cv.circle(fx(0.85), fy(0.20), 8, (255, 220, 90))
+    cv.rect(fx(0.08), fy(0.55), int(w * 0.22), int(h * 0.28), (245, 245, 240))
+    cv.rect(fx(0.13), fy(0.55), int(w * 0.12), 3, (40, 40, 40))
     for i, col in enumerate(((34, 139, 80), (235, 205, 30), (178, 34, 34))):
-        cv.circle(x + int(w * (0.48 + i * 0.14)), y + int(h * 0.68), 9, col)
-        cv.rect(x + int(w * (0.48 + i * 0.14)) - 9, y + int(h * 0.68) - 2, 18, 3, (255, 255, 255))
+        cx = fx(0.48 + i * 0.14)
+        cy = fy(0.68)
+        cv.circle(cx, cy, 9, col)
+        cv.rect(cx - 9, cy - 2, 18, 3, (255, 255, 255))
     for i in range(4):
-        cx = x + int(w * (0.36 + i * 0.05))
-        cv.circle(cx, y + int(h * 0.88), 4, (40, 36, 30))
-        cv.rect(cx - 4, y + int(h * 0.90), 8, int(h * 0.10), (40, 36, 30))
+        cx = fx(0.36 + i * 0.05)
+        cv.circle(cx, fy(0.88), 4, (40, 36, 30))
+        cv.rect(cx - 4, fy(0.90), 8, int(h * 0.10), (40, 36, 30))
 
 
 def art_acc(cv, x, y, w, h):
     # Wake Forest black-and-gold celebration; scoreboard 34-31; confetti.
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (30, 30, 36), (70, 60, 40))
     # scoreboard
-    cv.rect(x + int(w * 0.30), y + int(h * 0.08), int(w * 0.40), int(h * 0.30), (12, 12, 16))
-    cv.rect(x + int(w * 0.30), y + int(h * 0.08), int(w * 0.40), 2, (200, 170, 40))
-    cv.ellipse(x + int(w * 0.38), y + int(h * 0.22), 7, 6, (20, 18, 16))
-    cv.ellipse(x + int(w * 0.62), y + int(h * 0.22), 7, 6, (200, 170, 40))
-    cv.line(x + int(w * 0.38), y + int(h * 0.32), x + int(w * 0.62), y + int(h * 0.32), (200, 170, 40), 1)
+    cv.rect(fx(0.30), fy(0.08), int(w * 0.40), int(h * 0.30), (12, 12, 16))
+    cv.rect(fx(0.30), fy(0.08), int(w * 0.40), 2, (200, 170, 40))
+    cv.ellipse(fx(0.38), fy(0.22), 7, 6, (20, 18, 16))
+    cv.ellipse(fx(0.62), fy(0.22), 7, 6, (200, 170, 40))
+    cv.line(fx(0.38), fy(0.32), fx(0.62), fy(0.32), (200, 170, 40), 1)
     # helmets
-    for i, (hx, col) in enumerate(((0.22, (20, 18, 16)), (0.50, (200, 170, 40)), (0.78, (20, 18, 16)))):
-        cx = x + int(w * hx)
-        cy = y + int(h * 0.62)
+    for hx, col in ((0.22, (20, 18, 16)), (0.50, (200, 170, 40)), (0.78, (20, 18, 16))):
+        cx = fx(hx)
+        cy = fy(0.62)
         cv.circle(cx, cy, 10, col)
         cv.rect(cx - 10, cy + 2, 20, 4, col)
         cv.circle(cx + 4, cy - 2, 3, WHITE)
     # confetti
-    for i, (fx, fy, col) in enumerate(((0.08, 0.15, (200, 170, 40)), (0.18, 0.45, WHITE),
-                                       (0.88, 0.12, (200, 170, 40)), (0.92, 0.48, WHITE),
-                                       (0.55, 0.08, WHITE), (0.40, 0.50, (200, 170, 40)))):
-        cv.rect(x + int(w * fx), y + int(h * fy), 4, 2, col)
-    cv.rect(x, y + int(h * 0.88), w, int(h * 0.12), (20, 90, 40))
+    for cfx, cfy, col in ((0.08, 0.15, (200, 170, 40)), (0.18, 0.45, WHITE),
+                          (0.88, 0.12, (200, 170, 40)), (0.92, 0.48, WHITE),
+                          (0.55, 0.08, WHITE), (0.40, 0.50, (200, 170, 40))):
+        cv.rect(fx(cfx), fy(cfy), 4, 2, col)
+    cv.rect(x, fy(0.88), w, int(h * 0.12), (20, 90, 40))
 
 
 def art_ukraine(cv, x, y, w, h):
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (18, 30, 58), (52, 44, 70))
-    cv.circle(x + int(w * 0.72), y + int(h * 0.30), 8, (255, 170, 60))
-    cv.circle(x + int(w * 0.72), y + int(h * 0.30), 4, (255, 230, 140))
-    cv.circle(x + int(w * 0.30), y + int(h * 0.22), 4, (255, 200, 90))
+    cv.circle(fx(0.72), fy(0.30), 8, (255, 170, 60))
+    cv.circle(fx(0.72), fy(0.30), 4, (255, 230, 140))
+    cv.circle(fx(0.30), fy(0.22), 4, (255, 200, 90))
     for bx, bh in ((0.05, 0.55), (0.20, 0.70), (0.38, 0.50), (0.82, 0.62)):
-        cv.rect(x + int(w * bx), y + int(h * (1 - bh)), int(w * 0.12), int(h * bh), (10, 12, 22))
+        cv.rect(fx(bx), fy(1 - bh), int(w * 0.12), int(h * bh), (10, 12, 22))
     for wx, wy in ((0.08, 0.55), (0.12, 0.65), (0.24, 0.45), (0.42, 0.60), (0.86, 0.50)):
-        cv.rect(x + int(w * wx), y + int(h * wy), 3, 3, (255, 220, 120))
-    cv.line(x + int(w * 0.55), y + int(h * 0.10), x + int(w * 0.70), y + int(h * 0.28), WHITE, 1)
-    cv.circle(x + int(w * 0.70), y + int(h * 0.28), 2, WHITE)
-    cv.rect(x + int(w * 0.55), y + int(h * 0.82), int(w * 0.40), int(h * 0.10), (90, 100, 110))
-    cv.rect(x, y + int(h * 0.90), w, int(h * 0.10), (60, 110, 170))
+        cv.rect(fx(wx), fy(wy), 3, 3, (255, 220, 120))
+    cv.line(fx(0.55), fy(0.10), fx(0.70), fy(0.28), WHITE, 1)
+    cv.circle(fx(0.70), fy(0.28), 2, WHITE)
+    cv.rect(fx(0.55), fy(0.82), int(w * 0.40), int(h * 0.10), (90, 100, 110))
+    cv.rect(x, fy(0.90), w, int(h * 0.10), (60, 110, 170))
 
 
 def art_big12(cv, x, y, w, h):
     # Utah comeback: last-second TD, red-white celebration under lights.
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (20, 40, 70), (60, 30, 40))
-    cv.circle(x + int(w * 0.18), y + int(h * 0.16), 6, (255, 240, 180))
-    cv.circle(x + int(w * 0.82), y + int(h * 0.14), 6, (255, 240, 180))
+    for lx, ly in ((0.18, 0.16), (0.82, 0.14)):
+        cv.circle(fx(lx), fy(ly), 6, (255, 240, 180))
     # stadium lights
-    cv.rect(x + int(w * 0.14), y + int(h * 0.20), 3, int(h * 0.30), (200, 200, 200))
-    cv.rect(x + int(w * 0.83), y + int(h * 0.18), 3, int(h * 0.30), (200, 200, 200))
+    cv.rect(fx(0.14), fy(0.20), 3, int(h * 0.30), (200, 200, 200))
+    cv.rect(fx(0.83), fy(0.18), 3, int(h * 0.30), (200, 200, 200))
     # field
-    cv.rect(x, y + int(h * 0.62), w, int(h * 0.38), (30, 110, 50))
+    cv.rect(x, fy(0.62), w, int(h * 0.38), (30, 110, 50))
     for i in range(6):
-        cv.line(x + int(w * (0.08 + i * 0.16)), y + int(h * 0.62),
-                x + int(w * (0.08 + i * 0.16)), y + h, (240, 240, 240), 1)
+        lx = fx(0.08 + i * 0.16)
+        cv.line(lx, fy(0.62), lx, y + h, (240, 240, 240), 1)
     # football + players
-    cv.ellipse(x + int(w * 0.50), y + int(h * 0.30), 9, 5, (150, 90, 40))
-    cv.line(x + int(w * 0.50) - 5, y + int(h * 0.30), x + int(w * 0.50) + 5, y + int(h * 0.30), WHITE, 1)
-    for i, col in enumerate(((0.30, (200, 40, 40)), (0.50, WHITE), (0.70, (200, 40, 40)))):
-        cx = x + int(w * col[0])
-        cv.circle(cx, y + int(h * 0.78), 5, col[1])
-        cv.rect(cx - 5, y + int(h * 0.80), 10, int(h * 0.12), col[1])
+    cv.ellipse(fx(0.50), fy(0.30), 9, 5, (150, 90, 40))
+    cv.line(fx(0.50) - 5, fy(0.30), fx(0.50) + 5, fy(0.30), WHITE, 1)
+    for i, (px_, col) in enumerate(((0.30, (200, 40, 40)), (0.50, WHITE), (0.70, (200, 40, 40)))):
+        cx = fx(px_)
+        cv.circle(cx, fy(0.78), 5, col)
+        cv.rect(cx - 5, fy(0.80), 10, int(h * 0.12), col)
         if i == 1:
-            cv.line(cx - 8, y + int(h * 0.72), cx - 4, y + int(h * 0.78), col[1], 2)
-            cv.line(cx + 8, y + int(h * 0.72), cx + 4, y + int(h * 0.78), col[1], 2)
+            cv.line(cx - 8, fy(0.72), cx - 4, fy(0.78), col, 2)
+            cv.line(cx + 8, fy(0.72), cx + 4, fy(0.78), col, 2)
 
 
 def art_bitcoin(cv, x, y, w, h):
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.rect(x, y, w, h, (24, 18, 18))
     pts = []
     n = 9
     for i in range(n):
-        px = x + int(w * (0.05 + 0.90 * i / (n - 1)))
-        py = y + int(h * (0.15 + 0.65 * i / (n - 1) + (0.08 if i % 3 == 0 else 0)))
+        px = fx(0.05 + 0.90 * i / (n - 1))
+        py = fy(0.15 + 0.65 * i / (n - 1) + (0.08 if i % 3 == 0 else 0))
         pts.append((px, py))
     for i in range(n - 1):
         cv.line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], (255, 70, 60), 2)
     for i, (px, py) in enumerate(pts):
         col = (255, 70, 60) if i % 2 == 0 else (60, 180, 90)
         cv.rect(px - 2, py - 6, 4, 12, col)
-    cv.circle(x + int(w * 0.82), y + int(h * 0.30), 9, (247, 147, 26))
-    cv.rect(x + int(w * 0.82) - 1, y + int(h * 0.30) - 5, 2, 10, WHITE)
-    cv.rect(x + int(w * 0.82) - 4, y + int(h * 0.30) - 2, 8, 2, WHITE)
+    cv.circle(fx(0.82), fy(0.30), 9, (247, 147, 26))
+    cv.rect(fx(0.82) - 1, fy(0.30) - 5, 2, 10, WHITE)
+    cv.rect(fx(0.82) - 4, fy(0.30) - 2, 8, 2, WHITE)
 
 
 def art_houthi(cv, x, y, w, h):
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (20, 34, 60), (40, 60, 90))
-    cv.line(x + int(w * 0.15), y + int(h * 0.20), x + int(w * 0.35), y + int(h * 0.45), (255, 220, 120), 1)
-    cv.line(x + int(w * 0.60), y + int(h * 0.15), x + int(w * 0.75), y + int(h * 0.40), (255, 220, 120), 1)
-    cv.rect(x, y + int(h * 0.55), w, int(h * 0.45), (52, 110, 160))
-    cv.rect(x + int(w * 0.10), y + int(h * 0.48), int(w * 0.55), int(h * 0.08), (120, 90, 60))
-    cv.poly([(x + int(w * 0.20), y + int(h * 0.48)), (x + int(w * 0.24), y + int(h * 0.30)),
-             (x + int(w * 0.28), y + int(h * 0.48))], (255, 150, 30))
-    cv.poly([(x + int(w * 0.30), y + int(h * 0.48)), (x + int(w * 0.33), y + int(h * 0.36)),
-             (x + int(w * 0.36), y + int(h * 0.48))], (255, 210, 60))
-    cv.poly([(x + int(w * 0.68), y + int(h * 0.62)), (x + int(w * 0.72), y + int(h * 0.55)),
-             (x + int(w * 0.80), y + int(h * 0.62)), (x + int(w * 0.76), y + int(h * 0.70))],
+    cv.line(fx(0.15), fy(0.20), fx(0.35), fy(0.45), (255, 220, 120), 1)
+    cv.line(fx(0.60), fy(0.15), fx(0.75), fy(0.40), (255, 220, 120), 1)
+    cv.rect(x, fy(0.55), w, int(h * 0.45), (52, 110, 160))
+    cv.rect(fx(0.10), fy(0.48), int(w * 0.55), int(h * 0.08), (120, 90, 60))
+    cv.poly([(fx(0.20), fy(0.48)), (fx(0.24), fy(0.30)), (fx(0.28), fy(0.48))], (255, 150, 30))
+    cv.poly([(fx(0.30), fy(0.48)), (fx(0.33), fy(0.36)), (fx(0.36), fy(0.48))], (255, 210, 60))
+    cv.poly([(fx(0.68), fy(0.62)), (fx(0.72), fy(0.55)), (fx(0.80), fy(0.62)), (fx(0.76), fy(0.70))],
             (30, 30, 34))
-    cv.rect(x + int(w * 0.70), y + int(h * 0.50), 2, int(h * 0.12), (30, 30, 34))
+    cv.rect(fx(0.70), fy(0.50), 2, int(h * 0.12), (30, 30, 34))
 
 
 def art_mi6(cv, x, y, w, h):
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.rect(x, y, w, h, (16, 24, 40))
-    cv.rect(x + int(w * 0.10), y + int(h * 0.14), int(w * 0.80), int(h * 0.58), (210, 225, 240))
+    cv.rect(fx(0.10), fy(0.14), int(w * 0.80), int(h * 0.58), (210, 225, 240))
     nodes = [(0.22, 0.28), (0.45, 0.22), (0.68, 0.30), (0.32, 0.48), (0.58, 0.50), (0.80, 0.44)]
     for i in range(len(nodes) - 1):
-        cv.line(x + int(w * nodes[i][0]), y + int(h * nodes[i][1]),
-                x + int(w * nodes[i + 1][0]), y + int(h * nodes[i + 1][1]), (90, 130, 180), 1)
-    cv.line(x + int(w * nodes[0][0]), y + int(h * nodes[0][1]),
-            x + int(w * nodes[3][0]), y + int(h * nodes[3][1]), (90, 130, 180), 1)
+        cv.line(fx(nodes[i][0]), fy(nodes[i][1]),
+                fx(nodes[i + 1][0]), fy(nodes[i + 1][1]), (90, 130, 180), 1)
+    cv.line(fx(nodes[0][0]), fy(nodes[0][1]),
+            fx(nodes[3][0]), fy(nodes[3][1]), (90, 130, 180), 1)
     for nx, ny in nodes:
-        cv.circle(x + int(w * nx), y + int(h * ny), 4, (24, 74, 138))
-    cv.rect(x + int(w * 0.42), y + int(h * 0.78), int(w * 0.16), int(h * 0.22), (70, 70, 78))
-    cv.line(x + int(w * 0.15), y + int(h * 0.92), x + int(w * 0.45), y + int(h * 0.78),
-            (220, 60, 50), 2)
-    cv.line(x + int(w * 0.45), y + int(h * 0.78), x + int(w * 0.85), y + int(h * 0.90),
-            (220, 60, 50), 2)
+        cv.circle(fx(nx), fy(ny), 4, (24, 74, 138))
+    cv.rect(fx(0.42), fy(0.78), int(w * 0.16), int(h * 0.22), (70, 70, 78))
+    cv.line(fx(0.15), fy(0.92), fx(0.45), fy(0.78), (220, 60, 50), 2)
+    cv.line(fx(0.45), fy(0.78), fx(0.85), fy(0.90), (220, 60, 50), 2)
 
 
 def art_heat(cv, x, y, w, h):
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (255, 170, 70), (235, 110, 40))
-    cv.circle(x + int(w * 0.78), y + int(h * 0.26), 11, (255, 240, 160))
-    cv.rect(x + int(w * 0.12), y + int(h * 0.18), 7, int(h * 0.62), (250, 250, 245))
-    cv.rect(x + int(w * 0.12) + 2, y + int(h * 0.45), 3, int(h * 0.35), (220, 40, 30))
-    cv.circle(x + int(w * 0.12) + 3, y + int(h * 0.82), 6, (220, 40, 30))
-    cv.poly([(x + int(w * 0.55), y + int(h * 0.15)), (x + int(w * 0.72), y + int(h * 0.15)),
-             (x + int(w * 0.72), y + int(h * 0.45)), (x + int(w * 0.55), y + int(h * 0.45))],
-            (60, 50, 40))
-    cv.poly([(x + int(w * 0.42), y + int(h * 0.80)), (x + int(w * 0.58), y + int(h * 0.50)),
-             (x + int(w * 0.74), y + int(h * 0.80))], (255, 215, 0))
-    cv.rect(x + int(w * 0.56), y + int(h * 0.58), 3, int(h * 0.12), (30, 30, 30))
-    cv.rect(x + int(w * 0.55), y + int(h * 0.70), 5, 2, (30, 30, 30))
+    cv.circle(fx(0.78), fy(0.26), 11, (255, 240, 160))
+    tx = fx(0.12)
+    cv.rect(tx, fy(0.18), 7, int(h * 0.62), (250, 250, 245))
+    cv.rect(tx + 2, fy(0.45), 3, int(h * 0.35), (220, 40, 30))
+    cv.circle(tx + 3, fy(0.82), 6, (220, 40, 30))
+    cv.poly([(fx(0.55), fy(0.15)), (fx(0.72), fy(0.15)),
+             (fx(0.72), fy(0.45)), (fx(0.55), fy(0.45))], (60, 50, 40))
+    cv.poly([(fx(0.42), fy(0.80)), (fx(0.58), fy(0.50)), (fx(0.74), fy(0.80))], (255, 215, 0))
+    cv.rect(fx(0.56), fy(0.58), 3, int(h * 0.12), (30, 30, 30))
+    cv.rect(fx(0.55), fy(0.70), 5, 2, (30, 30, 30))
 
 
 def art_wbbl(cv, x, y, w, h):
+    fx = lambda f: x + int(w * f)
+    fy = lambda f: y + int(h * f)
     cv.vgrad(x, y, w, h, (150, 200, 120), (90, 150, 80))
-    cv.rect(x, y + int(h * 0.45), w, int(h * 0.55), (60, 120, 55))
-    cv.rect(x + int(w * 0.42), y + int(h * 0.45), int(w * 0.16), int(h * 0.55), (140, 110, 60))
+    cv.rect(x, fy(0.45), w, int(h * 0.55), (60, 120, 55))
+    cv.rect(fx(0.42), fy(0.45), int(w * 0.16), int(h * 0.55), (140, 110, 60))
     for i in range(3):
-        cv.rect(x + int(w * (0.46 + i * 0.035)), y + int(h * 0.20), 3, int(h * 0.28), (240, 210, 90))
-    cv.rect(x + int(w * 0.44), y + int(h * 0.18), int(w * 0.13), 3, (240, 210, 90))
-    cv.poly([(x + int(w * 0.72), y + int(h * 0.30)), (x + int(w * 0.78), y + int(h * 0.28)),
-             (x + int(w * 0.84), y + int(h * 0.55)), (x + int(w * 0.78), y + int(h * 0.57))],
-            (150, 105, 60))
-    cv.circle(x + int(w * 0.22), y + int(h * 0.62), 4, (200, 40, 40))
-    cv.ellipse(x + int(w * 0.85), y + int(h * 0.25), 10, 4, WHITE)
+        cv.rect(fx(0.46 + i * 0.035), fy(0.20), 3, int(h * 0.28), (240, 210, 90))
+    cv.rect(fx(0.44), fy(0.18), int(w * 0.13), 3, (240, 210, 90))
+    cv.poly([(fx(0.72), fy(0.30)), (fx(0.78), fy(0.28)),
+             (fx(0.84), fy(0.55)), (fx(0.78), fy(0.57))], (150, 105, 60))
+    cv.circle(fx(0.22), fy(0.62), 4, (200, 40, 40))
+    cv.ellipse(fx(0.85), fy(0.25), 10, 4, WHITE)
 
 # ---------------- content ----------------
 
@@ -631,64 +663,65 @@ DOTS = [(77.2, 28.6), (69.2, 41.3), (139.0, -4.1), (45.3, 2.0), (127.0, 37.6),
 MAP_X, MAP_Y, MAP_W, MAP_H = 14, 814, 336, 140
 
 
-def mpx(lon):
+def lon_x(lon):
     return MAP_X + (lon + 170) / 360.0 * MAP_W
 
 
-def mpy(lat):
+def lat_y(lat):
     return MAP_Y + (72 - lat) / 128.0 * MAP_H
 
 # ---------------- layout ----------------
 
 def draw(cv):
-    MX = 14
-    CW = 996
+    mx = 14
+    cw = 996
+
+    def right(s, yb, weight, size, col):
+        cv.text(mx + cw - cv.tw(s, weight, size), yb, s, weight, size, col)
 
     # masthead kicker row
-    cv.text(MX, 18, "THE WORLD IN ONE DAY", "b", 13, RED)
-    r1 = "40 STORIES"
-    cv.text(MX + CW - cv.tw(r1, "b", 15), 18, r1, "b", 15, NAVY)
-    r2 = "13 DRAWN SCENES \u00b7 10 REGIONS"
-    cv.text(MX + CW - cv.tw(r2, "r", 9), 31, r2, "r", 9, GRAY)
-    r3 = "SUNDAY 6 DECEMBER 2026 \u00b7 TIMES UTC"
-    cv.text(MX + CW - cv.tw(r3, "r", 9), 44, r3, "r", 9, GRAY)
+    cv.text(mx, 18, "THE WORLD IN ONE DAY", "b", 13, RED)
+    right("40 STORIES", 18, "b", 15, NAVY)
+    right("13 DRAWN SCENES \u00b7 10 REGIONS", 31, "r", 9, GRAY)
+    right("SUNDAY 6 DECEMBER 2026 \u00b7 TIMES UTC", 44, "r", 9, GRAY)
 
     # title
-    title = "Sunday 6 December 2026"
-    cv.text(MX, 98, title, "b", 60, INK)
+    cv.text(mx, 98, "Sunday 6 December 2026", "b", 60, INK)
     sub = ("Reko Diq siege ends \u00b7 Gambia votes \u00b7 Bitcoin crashes below "
            "$41,000 \u00b7 Fort Hood execution \u00b7 F-16 cause disputed "
            "\u2014 all dated 6 Dec")
-    cv.text(MX, 116, sub, "r", 12, INK)
+    cv.text(mx, 116, sub, "r", 12, INK)
 
     # stat strip
-    cv.hline(MX, 124, CW, LGRAY, 1)
-    colw = CW // 6
+    cv.hline(mx, 124, cw, LGRAY, 1)
+    colw = cw // 6
     for i, (num, lab) in enumerate(STATS):
-        x = MX + i * colw + 2
+        x = mx + i * colw + 2
         if i > 0:
-            cv.vline(MX + i * colw, 130, 44, LGRAY, 1)
+            cv.vline(mx + i * colw, 130, 44, LGRAY, 1)
         cv.text(x, 150, num, "b", 22, RED)
         cv.text(x, 168, lab, "r", 9, INK)
-    cv.hline(MX, 180, CW, LGRAY, 1)
+    cv.hline(mx, 180, cw, LGRAY, 1)
 
     # timeline
-    cv.rect(MX, 186, CW, 22, NAVY)
-    cv.text(MX + 8, 201, "TIMELINE UTC", "b", 10, GOLD)
-    cv.text(MX + 8 + cv.tw("TIMELINE UTC  ", "b", 10), 201, TIMELINE, "r", 10, WHITE)
+    cv.rect(mx, 186, cw, 22, NAVY)
+    tag = "TIMELINE UTC"
+    cv.text(mx + 8, 201, tag, "b", 10, GOLD)
+    cv.text(mx + 8 + cv.tw(tag + "  ", "b", 10), 201, TIMELINE, "r", 10, WHITE)
 
     # lead card
     ly = 212
-    cv.rect(MX, ly, CW, 140, CARD)
-    cv.hline(MX, ly, CW, LGRAY, 1)
-    cv.hline(MX, ly + 139, CW, LGRAY, 1)
-    cv.vline(MX, ly, 140, LGRAY, 1)
-    cv.vline(MX + CW - 1, ly, 140, LGRAY, 1)
-    art_reko(cv, MX + 1, ly + 1, 398, 138, big=True)
-    tx = MX + 414
+    cv.rect(mx, ly, cw, 140, CARD)
+    cv.hline(mx, ly, cw, LGRAY, 1)
+    cv.hline(mx, ly + 139, cw, LGRAY, 1)
+    cv.vline(mx, ly, 140, LGRAY, 1)
+    cv.vline(mx + cw - 1, ly, 140, LGRAY, 1)
+    art_reko(cv, mx + 1, ly + 1, 398, 138, big=True)
+    tx = mx + 414
     cv.text(tx, ly + 20, "LEAD \u00b7 PAKISTAN \u00b7 REKO DIQ", "b", 11, RED)
-    cv.text(tx, ly + 50, "REKO DIQ SIEGE ENDS \u2014", "b", 26, INK)
-    cv.text(tx, ly + 78, "8 HOSTAGES MURDERED, 1,000+ FREED", "b", 26, INK)
+    for dy, line in ((50, "REKO DIQ SIEGE ENDS \u2014"),
+                     (78, "8 HOSTAGES MURDERED, 1,000+ FREED")):
+        cv.text(tx, ly + dy, line, "b", 26, INK)
     cv.block(tx, ly + 86, LEAD_BODY, "r", 11, 582, 13, INK, maxlines=3)
     chipw = cv.chip(tx, ly + 126, "CONFIRMED", GREEN)
     cv.text(tx + chipw + 8, ly + 135, "ISPR \u00b7 Al Jazeera \u00b7 The News, 5\u20136 Dec",
@@ -699,59 +732,56 @@ def draw(cv):
     y0 = 356
     for idx, (kick, head, body, src, tag, tagc, art) in enumerate(CARDS):
         row, col = divmod(idx, 4)
-        x = MX + col * (cardw + gap)
+        x = mx + col * (cardw + gap)
         y = y0 + row * (cardh + gap)
         cv.rect(x, y, cardw, cardh, CARD)
-        cv.hline(x, y, cardw, LGRAY, 1)
-        cv.hline(x, y + cardh - 1, cardw, LGRAY, 1)
-        cv.vline(x, y, cardh, LGRAY, 1)
-        cv.vline(x + cardw - 1, y, cardh, LGRAY, 1)
+        cv.rect(x, y, cardw, 1, LGRAY)
+        cv.rect(x, y + cardh - 1, cardw, 1, LGRAY)
+        cv.rect(x, y, 1, cardh, LGRAY)
+        cv.rect(x + cardw - 1, y, 1, cardh, LGRAY)
         art(cv, x + 1, y + 1, cardw - 2, 42)
         # number badge
         cv.circle(x + 14, y + 14, 10, RED)
         num = str(idx + 2)
-        cv.text(x + 14 - cv.tw(num, "b", 11) // 2, y + 18, num, "b", 11, WHITE)
+        nw = cv.tw(num, "b", 11)
+        cv.text(x + 14 - nw // 2, y + 18, num, "b", 11, WHITE)
         cv.text(x + 8, y + 54, kick, "b", 9, RED)
         yy = cv.block(x + 8, y + 58, head, "b", 13, cardw - 16, 14, INK, maxlines=2)
         cv.block(x + 8, yy + 2, body, "r", 10, cardw - 16, 12, INK, maxlines=3)
+        src_y = y + cardh - 7
         if tag:
             wch = cv.chip(x + 8, y + cardh - 16, tag, tagc)
-            cv.text(x + 8 + wch + 6, y + cardh - 7, src, "r", 8, GRAY)
+            cv.text(x + 8 + wch + 6, src_y, src, "r", 8, GRAY)
         else:
-            cv.text(x + 8, y + cardh - 7, src, "r", 8, GRAY)
+            cv.text(x + 8, src_y, src, "r", 8, GRAY)
 
     # bottom: map + also-on
     by = 796
-    cv.text(MX, by + 10, "WHERE IT HAPPENED", "b", 11, INK)
+    cv.text(mx, by + 10, "WHERE IT HAPPENED", "b", 11, INK)
     cv.text(358, by + 10, "ALSO ON SUNDAY 6 DECEMBER", "b", 11, INK)
-    r = "14\u201340 \u00b7 27 MORE STORIES"
-    cv.text(MX + CW - cv.tw(r, "b", 9), by + 10, r, "b", 9, RED)
+    right("14\u201340 \u00b7 27 MORE STORIES", by + 10, "b", 9, RED)
     # map land
     for poly in CONTINENTS:
-        cv.poly([(int(mpx(lon)), int(mpy(lat))) for lon, lat in poly], (198, 214, 188))
+        cv.poly([(int(lon_x(lon)), int(lat_y(lat))) for lon, lat in poly], (198, 214, 188))
     for lon, lat in DOTS:
-        cv.circle(int(mpx(lon)), int(mpy(lat)), 2, GRAY)
+        cv.circle(int(lon_x(lon)), int(lat_y(lat)), 2, GRAY)
+    nudges = {13: (7, -5), 12: (-6, 3)}
     for n, lon, lat in PINS:
-        px, py = int(mpx(lon)), int(mpy(lat))
-        if n == 13:
-            px += 7
-            py -= 5
-        if n == 12:
-            px -= 6
-            py += 3
+        px, py = int(lon_x(lon)), int(lat_y(lat))
+        dx, dy = nudges.get(n, (0, 0))
+        px += dx
+        py += dy
         cv.circle(px, py, 6, RED)
         s = str(n)
         cv.text(px - cv.tw(s, "b", 8) // 2, py + 3, s, "b", 8, WHITE)
-    cv.text(MX, 952, "Red pins 1\u201313 = drawn scenes; grey dots = also-on.",
+    cv.text(mx, 952, "Red pins 1\u201313 = drawn scenes; grey dots = also-on.",
             "r", 9, GRAY)
     # also-on columns
     col1x, col2x = 358, 688
     colw2 = 316
     for i, (title, src) in enumerate(ALSO_ON):
-        if i < 14:
-            cx, ry = col1x, 814 + i * 10
-        else:
-            cx, ry = col2x, 814 + (i - 14) * 10
+        cx = col1x if i < 14 else col2x
+        ry = 814 + (i if i < 14 else i - 14) * 10
         num = str(14 + i)
         cv.text(cx, ry + 8, num, "b", 9, RED)
         nx = cx + cv.tw(num, "b", 9) + 4
@@ -767,20 +797,21 @@ def draw(cv):
 
     # date check
     dy = 960
-    cv.rect(MX, dy, CW, 32, PAPER)
-    cv.hline(MX, dy, CW, RED, 2)
-    cv.hline(MX, dy + 31, CW, RED, 2)
-    cv.vline(MX, dy, 32, RED, 2)
-    cv.vline(MX + CW - 2, dy, 32, RED, 2)
-    cv.text(MX + 8, dy + 11, "DATE CHECK \u2014 NOT 6 DECEMBER, SO LEFT OUT:",
+    cv.rect(mx, dy, cw, 32, PAPER)
+    cv.rect(mx, dy, cw, 2, RED)
+    cv.rect(mx, dy + 31, cw, 2, RED)
+    cv.rect(mx, dy, 2, 32, RED)
+    cv.rect(mx + cw - 2, dy, 2, 32, RED)
+    cv.text(mx + 8, dy + 11, "DATE CHECK \u2014 NOT 6 DECEMBER, SO LEFT OUT:",
             "b", 9, RED)
-    cv.block(MX + 8, dy + 14, DATE_CHECK, "r", 9, CW - 16, 10, INK)
+    cv.block(mx + 8, dy + 14, DATE_CHECK, "r", 9, cw - 16, 10, INK)
 
     # footer
     foot = ("THE WORLD IN ONE DAY \u2014 Sunday 6 December 2026 \u00b7 40 stories "
             "\u00b7 10 regions \u00b7 Sources as labelled \u00b7 Drawings are "
             "illustrations, not photos")
-    cv.text(MX + (CW - cv.tw(foot, "r", 8)) // 2, 1010, foot, "r", 8, GRAY)
+    fw = cv.tw(foot, "r", 8)
+    cv.text(mx + (cw - fw) // 2, 1010, foot, "r", 8, GRAY)
 
 
 def main():
@@ -789,9 +820,9 @@ def main():
     data = png_bytes(cv)
     outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", ".")
     path = os.path.join(outdir, "entry.png")
-    with open(path, "wb") as f:
-        f.write(data)
-    print("wrote", path, len(data), "bytes")
+    with open(path, "wb") as handle:
+        handle.write(data)
+    print("wrote %s %d bytes" % (path, len(data)))
 
 
 if __name__ == "__main__":
